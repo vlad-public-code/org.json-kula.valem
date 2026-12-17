@@ -149,6 +149,39 @@ class ModelSpecValidatorViewTest {
         return ModelSpecValidator.validate(spec);
     }
 
+    @Test
+    void view_definition_without_views_array_is_an_error() throws Exception {
+        // The shape an LLM produced for valem.run's car-power model: a root component, no `views`.
+        var result = validate("""
+                { "id": "car", "schema": {},
+                  "viewDefinition": { "type": "panel", "title": "Car", "children": [
+                    { "type": "field", "path": "$.weight" } ] } }
+                """);
+        assertThat(result.isValid()).isFalse();
+        assertThat(errorMessages(result)).anyMatch(m -> m.contains("'views' array is required"));
+    }
+
+    @Test
+    void component_without_id_is_an_error() throws Exception {
+        var result = validate("""
+                { "id": "car", "schema": {},
+                  "viewDefinition": { "views": [
+                    { "id": "main", "components": [ { "type": "numericField", "bind": "$.w" } ] } ] } }
+                """);
+        assertThat(errorMessages(result)).anyMatch(m -> m.contains("missing its 'id'"));
+    }
+
+    @Test
+    void component_with_path_instead_of_bind_is_an_error() throws Exception {
+        var result = validate("""
+                { "id": "car", "schema": {},
+                  "viewDefinition": { "views": [
+                    { "id": "main", "components": [
+                      { "id": "w", "type": "numericField", "path": "$.w" } ] } ] } }
+                """);
+        assertThat(errorMessages(result)).anyMatch(m -> m.contains("Use 'bind'"));
+    }
+
     private List<String> errorMessages(ModelSpecValidator.ValidationResult result) {
         return result.errors().stream().map(ModelSpecValidator.ValidationError::message).toList();
     }

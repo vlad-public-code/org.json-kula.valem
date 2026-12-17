@@ -1,5 +1,5 @@
-import { useState, useCallback, useMemo } from 'react';
-import type { CSSProperties } from 'react';
+import { Component, useState, useCallback, useMemo } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import type { ViewDefinition, ModelState, MetaCache, MutationMap, ProvenanceSource } from './types';
 import { ViewContext } from './ViewContext';
 import { canonicalPath } from './provenance';
@@ -67,7 +67,36 @@ const MAX_HISTORY = 20;
  * Root renderer component. Evaluates all dynamic expressions from the ViewDefinition
  * client-side and renders the component tree for the active view.
  */
-export function ViewRenderer({
+export function ViewRenderer(props: ViewRendererProps) {
+  // A spec whose view is malformed must cost the author one panel, never the page around it.
+  return (
+    <ViewErrorBoundary resetKey={props.viewDef}>
+      <ViewRendererImpl {...props} />
+    </ViewErrorBoundary>
+  );
+}
+
+/** Contains a render-time throw from anywhere in the view tree to the view's own panel. */
+class ViewErrorBoundary extends Component<
+  { resetKey: unknown; children: ReactNode },
+  { error: Error | null }
+> {
+  state: { error: Error | null } = { error: null };
+  static getDerivedStateFromError(error: Error) { return { error }; }
+  componentDidUpdate(prev: { resetKey: unknown }) {
+    if (prev.resetKey !== this.props.resetKey && this.state.error) this.setState({ error: null });
+  }
+  render() {
+    if (!this.state.error) return this.props.children;
+    return (
+      <div role="alert" data-testid="view-error" style={{ padding: 16, border: '1px solid currentColor', borderRadius: 6 }}>
+        This model's view could not be displayed: {this.state.error.message}
+      </div>
+    );
+  }
+}
+
+function ViewRendererImpl({
   modelId,
   viewDef,
   state,
@@ -102,8 +131,11 @@ export function ViewRenderer({
       pulsingPaths: provenancePulsingPaths ?? EMPTY_PATHS,
     };
   }, [provenance, hover, onHover, provenanceSelectedPath, onProvenanceSelect, provenancePulsingPaths, noop]);
+  // A view definition without a `views` array (e.g. a root-level component an LLM wrote) is
+  // treated as "no views" rather than crashing the page.
+  const views = viewDef?.views ?? [];
   const [internalViewId, setInternalViewId] = useState<string>(
-    externalViewId ?? viewDef.defaultView ?? viewDef.views[0]?.id ?? '',
+    externalViewId ?? viewDef?.defaultView ?? views[0]?.id ?? '',
   );
   const activeViewId = externalViewId ?? internalViewId;
 
@@ -133,7 +165,7 @@ export function ViewRenderer({
     onNavigate?.(target.viewId);
   }, [history, onNavigate]);
 
-  const view = viewDef.views.find(v => v.id === activeViewId) ?? viewDef.views[0];
+  const view = views.find(v => v.id === activeViewId) ?? views[0];
 
   // An item view is authored against the array pattern (`$.debts[*].name`); the scope binds it to
   // the element the user actually opened. Unscoped views are passed through untouched.
@@ -155,16 +187,22 @@ export function ViewRenderer({
    * less expected than staying. Home is the declared `defaultView`, or the first view when none is
    * declared — the same fallback the initial active view uses, so the two cannot disagree.
    */
-  const home = viewDef.defaultView ?? viewDef.views[0]?.id;
+  const home = viewDef?.defaultView ?? views[0]?.id;
   const backTarget = history[history.length - 1];
   const showBack =
     !!backTarget &&
     !!view &&
     view.id !== home &&
     !hasNavigationAway(view.components, view.id);
-  const backLabel = viewDef.views.find(v => v.id === backTarget?.viewId)?.label;
+  const backLabel = views.find(v => v.id === backTarget?.viewId)?.label;
 
-  if (!view) return null;
+  if (!view) {
+    return (
+      <div role="status" data-testid="view-empty" style={{ padding: 16, opacity: 0.7 }}>
+        This model has no valid view to display.
+      </div>
+    );
+  }
 
   // A read-only view still lets its inputs render (disabled — see ComponentRenderer), but no edit
   // must ever reach the server. Guard onMutate here as well as at each field so an action component
