@@ -278,7 +278,16 @@ public final class ModelSpecValidator {
         com.fasterxml.jackson.databind.JsonNode vd = spec.viewDefinition();
         if (vd == null || !vd.isObject()) return;
         com.fasterxml.jackson.databind.JsonNode views = vd.get("views");
-        if (views == null || !views.isArray()) return;
+        if (views == null || !views.isArray()) {
+            // Without this the whole view layer below silently skips, and a root-level component
+            // (an LLM's habit: {"type":"panel","children":[...]}) binds to ZERO views and renders blank.
+            out.add(error("viewDefinition", "viewDefinition must have the shape "
+                    + "{\"defaultView\": \"main\", \"views\": [{\"id\": \"main\", \"title\": \"...\", "
+                    + "\"components\": [ ... ]}]} - a 'views' array is required. Components such as "
+                    + "'panel'/'card' belong inside a view's 'components' array, not directly in "
+                    + "viewDefinition. Omit viewDefinition entirely if the model has no UI."));
+            return;
+        }
 
         Set<String> viewIds = new LinkedHashSet<>();
         for (com.fasterxml.jackson.databind.JsonNode view : views) {
@@ -311,6 +320,10 @@ public final class ModelSpecValidator {
         if (components == null || !components.isArray()) return;
         for (com.fasterxml.jackson.databind.JsonNode c : components) {
             String id = textField(c, "id");
+            if (id == null) {
+                out.add(error("viewDefinition.views." + viewId, "a '" + textField(c, "type")
+                        + "' component is missing its 'id' - every component needs a unique id"));
+            }
             if (id != null && !ids.add(id)) {
                 out.add(error("viewDefinition.views." + viewId,
                         "Duplicate component id in view '" + viewId + "': " + id));
@@ -345,6 +358,10 @@ public final class ModelSpecValidator {
                 out.add(error(loc, "Unknown component type '" + type + "'"
                         + (suggestion != null ? " — did you mean '" + suggestion + "'?" : "")
                         + " Allowed types: " + ViewComponentTypes.allAsList()));
+            }
+            if (c.has("path") && !c.has("bind")) {
+                out.add(error(loc, "component has a 'path' property, which no component type reads. "
+                        + "Use 'bind' to attach it to a model field, e.g. \"bind\": \"" + c.get("path").asText() + "\""));
             }
             for (com.fasterxml.jackson.databind.JsonNode kids : ViewComponentTypes.childComponentLists(c)) {
                 checkComponentTypes(kids, viewId, out);

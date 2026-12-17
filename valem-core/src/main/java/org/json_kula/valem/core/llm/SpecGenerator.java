@@ -320,7 +320,16 @@ public final class SpecGenerator {
                 // parse/validation error. Same tier as embedded tests: repairable, tracked as
                 // best-effort, never a hard failure of an otherwise-valid spec.
                 List<ModelSpecValidator.ValidationError> viewFindings =
-                        ModelSpecValidator.lintView(spec);
+                        new java.util.ArrayList<>(ModelSpecValidator.lintView(spec));
+                // The caller asked for a UI but the model returned none (lintView is silent on a null
+                // view): repairable, so re-prompt instead of returning a model with nothing to show.
+                if (includeView && (spec.viewDefinition() == null || spec.viewDefinition().isNull())) {
+                    viewFindings.add(new ModelSpecValidator.ValidationError("viewDefinition",
+                            "viewDefinition is missing. A UI was requested: add a viewDefinition of the form "
+                            + "{\"defaultView\":\"main\",\"views\":[{\"id\":\"main\",\"components\":[...]}]} "
+                            + "with every component carrying a unique id and fields attached via 'bind'.",
+                            ModelSpecValidator.Severity.WARNING));
+                }
                 int softIssues = verifiable.size() + viewFindings.size();
                 if (softIssues == 0) {
                     ModelSpec finalSpec = markDerivedFieldsReadOnly(spec);
