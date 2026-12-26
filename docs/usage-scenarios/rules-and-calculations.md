@@ -64,7 +64,7 @@ explaining how it got there.
 | Sensible starting values | `defaultValues` — merged into newly-created containers only |
 | Change a live model safely | Spec evolution with `expectedVersion` + a schema check that refuses to strand existing data |
 | Prove a change is safe | Embedded `tests` run by `TestCaseRunner` — in the spec, versioned with the rules |
-| Answer "why?" months later | `explain` traces plus the durable, tamper-evident [audit trail]({% link deployment/operations.md %}) |
+| Answer "why?" months later | `explain` traces plus the durable, hash-chained [audit trail]({% link deployment/operations.md %}) |
 
 ## How it gets into your stack
 

@@ -37,11 +37,11 @@ public class LlmEffectExecutor extends EffectShell {
         long start = startTimer();
         try {
             if (llmClient == null) {
-                setPhase(modelId, l.statusPath(), l.dedupeKey(), "failed", "llm not configured");
+                setPhase(modelId, l.effectId(), l.statusPath(), l.dedupeKey(), "failed", "llm not configured");
                 recordFailure("llm", start);
                 return;
             }
-            setPhase(modelId, l.statusPath(), l.dedupeKey(), "in_flight", null);
+            setPhase(modelId, l.effectId(), l.statusPath(), l.dedupeKey(), "in_flight", null);
 
             LlmClient.CompletionOptions options =
                     new LlmClient.CompletionOptions(l.temperature(), l.responseSchema());
@@ -49,19 +49,19 @@ public class LlmEffectExecutor extends EffectShell {
 
             JsonNode response = parseJson(raw);
             if (response == null) {
-                setPhase(modelId, l.statusPath(), l.dedupeKey(), "failed",
+                setPhase(modelId, l.effectId(), l.statusPath(), l.dedupeKey(), "failed",
                         "llm response was not valid JSON");
                 recordFailure("llm", start);
                 return;
             }
             JsonataBindings bindings = new JsonataBindings().bindValue("response", response);
-            Map<String, JsonNode> values = evalResponseSet(l.responseSet(), mapper.nullNode(), bindings);
+            Map<String, JsonNode> values = evalResponseSet(l.responseSet(), currentState(modelId), bindings);
             applyFoldback(modelId, l.effectId(), l.statusPath(), l.dedupeKey(), values);
             recordSuccess("llm", start);
 
         } catch (Exception e) {
             log.warn("llm effect '{}' on model '{}' failed: {}", l.effectId(), modelId, e.toString());
-            setPhase(modelId, l.statusPath(), l.dedupeKey(), "failed", e.getMessage());
+            setPhase(modelId, l.effectId(), l.statusPath(), l.dedupeKey(), "failed", e.getMessage());
             recordFailure("llm", start);
         }
     }

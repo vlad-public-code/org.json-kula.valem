@@ -140,6 +140,20 @@ public class GlobalExceptionHandler {
         return pd;
     }
 
+    /** A write refused by the {@code AuthorizationHook}: 403 with the structured reason. */
+    @ExceptionHandler(org.json_kula.valem.service.AuthorizationDeniedException.class)
+    public ResponseEntity<Map<String, Object>> handleAuthorizationDenied(
+            org.json_kula.valem.service.AuthorizationDeniedException ex) {
+        log.warn("Write refused by authorization hook: model={} source={} code={}",
+                ex.modelId(), ex.source(), ex.reason().code());
+        Map<String, Object> reason = new java.util.LinkedHashMap<>();
+        reason.put("code", ex.reason().code());
+        reason.put("message", ex.reason().message());
+        if (ex.reason().path() != null) reason.put("path", ex.reason().path());
+        return ResponseEntity.status(org.springframework.http.HttpStatus.FORBIDDEN)
+                .body(Map.of("error", "Forbidden", "reason", reason));
+    }
+
     // ── Core engine exceptions ─────────────────────────────────────────────────
 
     @ExceptionHandler(ConstraintEvaluator.ConstraintViolationException.class)
@@ -193,6 +207,13 @@ public class GlobalExceptionHandler {
             org.springframework.web.servlet.NoHandlerFoundException ex) {
         log.debug("No handler: {} {}", ex.getHttpMethod(), ex.getRequestURL());
         return ProblemDetail.forStatusAndDetail(NOT_FOUND, "Not found");
+    }
+
+    /** The Spring Security firewall refused the request (for example a control character in a header): 400. */
+    @ExceptionHandler(org.springframework.security.web.firewall.RequestRejectedException.class)
+    public ProblemDetail handleRequestRejected(org.springframework.security.web.firewall.RequestRejectedException ex) {
+        log.warn("Request rejected by the firewall: {}", ex.getMessage());
+        return ProblemDetail.forStatusAndDetail(HttpStatus.BAD_REQUEST, "request rejected");
     }
 
     @ExceptionHandler(IllegalArgumentException.class)

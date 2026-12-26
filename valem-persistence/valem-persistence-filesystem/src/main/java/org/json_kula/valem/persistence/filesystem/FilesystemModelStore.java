@@ -115,7 +115,13 @@ public final class FilesystemModelStore implements ModelStore {
         Path dir = modelDir(modelId);
         if (!Files.exists(dir)) return;
         Files.deleteIfExists(dir.resolve(SPEC_FILE));
-        Files.deleteIfExists(dir);
+        try {
+            Files.deleteIfExists(dir);
+        } catch (java.nio.file.DirectoryNotEmptyException retained) {
+            // Something else lives here, typically the retained audit trail (an MCP or console delete keeps it): the
+            // spec and state are gone, which is all a delete owes; the audit store removes the directory with it.
+            log.debug("Kept directory of model {} (still holds {})", modelId, retained.getMessage());
+        }
         log.debug("Deleted persisted data for model '{}'", modelId);
     }
 

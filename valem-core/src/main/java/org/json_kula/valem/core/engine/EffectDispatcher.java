@@ -104,7 +104,7 @@ public final class EffectDispatcher {
 
     /**
      * Re-drives server effects left {@code pending}/{@code in_flight} — e.g. after a crash/restart while
-     * a request was mid-flight. Unlike {@link #evaluate}, this ignores the dirty set and the in-flight
+     * a request was mid-flight — or whose persisted edge key is stale (see {@link #isStuck}). Unlike {@link #evaluate}, this ignores the dirty set and the in-flight
      * guard (that is exactly the state we want to recover), but still requires the trigger to hold so we
      * do not re-fire an effect whose precondition no longer applies. At-least-once: idempotent remotes
      * should be guarded by an {@code Idempotency-Key} header.
@@ -127,16 +127,16 @@ public final class EffectDispatcher {
                     if (!d.isObject()) continue;
                     String statusPath = d.hasNonNull("statusPath")
                             ? d.get("statusPath").asText() : effect.statusPath();
-                    if (isStuck(context, statusPath)) {
+                    if (isStuck(context, statusPath, d.get("dedupeKey"))) {
                         result.add(buildFromDescriptor(effect, d, statusPath, d.get("dedupeKey")));
                     }
                 }
                 continue;
             }
 
-            if (isStuck(context, effect.statusPath())) {
-                JsonNode dedupe = effect.dedupeKey() != null
-                        ? evalNode(effect.dedupeKey(), context, bindings) : null;
+            JsonNode dedupe = effect.dedupeKey() != null
+                    ? evalNode(effect.dedupeKey(), context, bindings) : null;
+            if (isStuck(context, effect.statusPath(), dedupe)) {
                 result.add(build(effect, context, bindings, dedupe));
             }
         }
@@ -193,15 +193,45 @@ public final class EffectDispatcher {
         boolean aNull = a == null || a.isNull() || a.isMissingNode();
         boolean bNull = b == null || b.isNull() || b.isMissingNode();
         if (aNull || bNull) return aNull && bNull;
+        return sameKey(a, b);
+    }
+
+    /**
+     * Key equality that is numeric by value: Jackson's {@code equals} is type-strict (IntNode 1 vs
+     * LongNode 1 vs DoubleNode 1.0), and a persisted key re-read after a snapshot/JSON reload can come
+     * back as a different numeric node type than the freshly evaluated one. Non-numbers use equals.
+     */
+    static boolean sameKey(JsonNode a, JsonNode b) {
+        if (a.isNumber() && b.isNumber()) return a.decimalValue().compareTo(b.decimalValue()) == 0;
         return a.equals(b);
     }
 
-    private boolean isStuck(ObjectNode context, String statusPath) {
+    /**
+     * An effect is stuck when it was left {@code pending}/{@code in_flight}, OR when its persisted edge
+     * key ({@code statusPath.key}) is stale relative to the current {@code dedupeKey} value. The second
+     * case is the crash window between a fold-back commit (which advances the state the key is derived
+     * from) and the next fire's {@code in_flight} marker: the status then reads {@code applied} with the
+     * OLD key while the trigger holds for a NEW key, and nothing would ever re-drive it. Only a present,
+     * non-null stored key is compared, so a status with no key (never fired, or cleared by a cancelled
+     * fold-back) is not treated as stale.
+     */
+    private boolean isStuck(ObjectNode context, String statusPath, JsonNode currentKey) {
         ObjectNode io = readObjectAt(context, statusPath);
         if (io == null) return false;
         JsonNode phase = io.get("phase");
-        return phase != null && phase.isTextual()
-                && (phase.asText().equals("pending") || phase.asText().equals("in_flight"));
+        if (phase != null && phase.isTextual()
+                && (phase.asText().equals("pending") || phase.asText().equals("in_flight"))) {
+            return true;
+        }
+        // 'denied' is terminal: the authorization policy refused this effect's fold-back. Re-driving it
+        // would only be refused again, forever; a genuinely new input fires through the normal edge path.
+        if (phase != null && phase.isTextual() && phase.asText().equals("denied")) {
+            return false;
+        }
+        JsonNode storedKey = io.get("key");
+        boolean haveStored = storedKey != null && !storedKey.isNull() && !storedKey.isMissingNode();
+        boolean haveCurrent = currentKey != null && !currentKey.isNull() && !currentKey.isMissingNode();
+        return haveStored && haveCurrent && !sameKey(storedKey, currentKey);
     }
 
     /**
@@ -218,7 +248,7 @@ public final class EffectDispatcher {
             return true;
         }
         JsonNode storedKey = io.get("key");
-        return dedupe != null && storedKey != null && dedupe.equals(storedKey);
+        return dedupe != null && storedKey != null && sameKey(dedupe, storedKey);
     }
 
     /** Builds a server request from an already-evaluated fan-out descriptor object. */

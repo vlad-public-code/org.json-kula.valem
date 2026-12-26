@@ -40,7 +40,7 @@ try (var client = new ValemClient("http://localhost:8080", System.getenv("VALEM_
     var state = client.getState("insurance-quote");
     var why   = client.explain("insurance-quote", "$.quote.annualPremium");
     var trail  = client.audit("insurance-quote", new AuditQuery("$.quote", null, null, 50));
-    var intact = client.verifyAudit("insurance-quote").valid();  // tamper-evident hash chain
+    var intact = client.verifyAudit("insurance-quote").valid();  // hash chain
 
     // Subscribe to live changes — reconnects automatically until closed.
     Subscription sub = client.subscribe("insurance-quote", new ChangeListener() {

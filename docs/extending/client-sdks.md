@@ -53,7 +53,7 @@ npm install @valem/sdk
   accept an optional `paths` prefix filter, deliver parsed `ChangeEvent`s, and **reconnect with
   exponential backoff** (0.5s → 8s) until explicitly closed.
 - **Audit** exposes the durable trail (`GET /models/{id}/audit`) with path/time/limit filters —
-  the queryable superset of `explain` — plus `verifyAudit(id)` to check the tamper-evident hash chain.
+  the queryable superset of `explain` — plus `verifyAudit(id)` to check the hash chain.
 - Errors: any non-2xx throws `ValemError` (TS) / `ValemException` (Java) with the status
   and raw body.
 

@@ -73,7 +73,7 @@ then type into it and see derivations, constraints, and effects react live.
   executed post-commit behind an egress guard, and fold back into state as ordinary mutations —
   replay never re-runs I/O.
 - **Explainable.** Every derivation and constraint evaluation is traceable, with an optional durable,
-  tamper-evident audit trail.
+  hash-chained audit trail.
 - **Embeddable.** A pure-Java core with no framework lock-in, wrapped by an à-la-carte Spring layer.
 
 Not sure it fits your problem? [Usage scenarios]({% link usage-scenarios/index.md %}) covers the four

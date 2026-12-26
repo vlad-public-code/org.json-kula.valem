@@ -48,6 +48,87 @@ public interface ModelOperations {
     /** @see ModelService#patchMutate(String, JsonNode) */
     ModelService.MutationOutcome patchMutate(String id, JsonNode patchDoc);
 
+    /**
+     * As {@link #mutate(String, Map)}, attributing the write to an opaque {@code actor}. The default
+     * accepts only a null/blank actor and otherwise refuses, so an implementation that cannot carry the
+     * actor never silently drops it.
+     *
+     * @see ModelService#mutate(String, Map, String)
+     */
+    default ModelService.MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor) {
+        requireNoActor(actor);
+        return mutate(id, mutations);
+    }
+
+    /** @see ModelService#patchMutate(String, JsonNode, String) */
+    default ModelService.MutationOutcome patchMutate(String id, JsonNode patchDoc, String actor) {
+        requireNoActor(actor);
+        return patchMutate(id, patchDoc);
+    }
+
+    /**
+     * As {@link #mutate(String, Map, String)} for an in-process engine write that names its own
+     * {@linkplain WriteSources source}. Only {@link ModelService} can honour it; any other implementation
+     * (a remote server, reached over HTTP) cannot declare an engine source, and the default applies the write
+     * as an ordinary no-actor client write, which is what the remote server will see.
+     *
+     * @see ModelService#mutate(String, Map, String, String)
+     */
+    default ModelService.MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor, String source) {
+        return actor == null ? mutate(id, mutations) : mutate(id, mutations, actor);
+    }
+
+    /** @see ModelService#createModel(ModelSpec, String) */
+    default void createModel(ModelSpec spec, String actor) {
+        requireNoActor(actor);
+        createModel(spec);
+    }
+
+    /** @see ModelService#restore(String, Snapshot, String) */
+    default void restore(String id, Snapshot snapshot, String actor) {
+        requireNoActor(actor);
+        restore(id, snapshot);
+    }
+
+    /** @see ModelService#evolveSpec(String, SpecEvolution, String) */
+    default ModelSpec evolveSpec(String id, SpecEvolution evolution, String actor) {
+        requireNoActor(actor);
+        return evolveSpec(id, evolution);
+    }
+
+    /** @see ModelService#deleteModel(String, String) */
+    default void deleteModel(String id, String actor) {
+        requireNoActor(actor);
+        deleteModel(id);
+    }
+
+    /**
+     * As {@link #deleteModel(String, String)} with explicit {@link DeleteOptions}. Only {@link ModelService}
+     * honours the options (a remote server decides for itself); the default ignores them.
+     *
+     * @see ModelService#deleteModel(String, String, DeleteOptions)
+     */
+    default void deleteModel(String id, String actor, DeleteOptions options) {
+        deleteModel(id, actor);
+    }
+
+    /**
+     * Asks the authorization hook in force whether a write WOULD be allowed. Nothing is written or audited. Only
+     * {@link ModelService} knows its hook; the default throws, so a caller never reports a guess.
+     *
+     * @see ModelService#previewAuthorization(String, String, String, Map, String)
+     */
+    default AuthorizationDecision previewAuthorization(String id, String actor, String source,
+                                                       Map<String, JsonNode> values, String effectId) {
+        throw new UnsupportedOperationException("this ModelOperations cannot preview an authorization decision");
+    }
+
+    private static void requireNoActor(String actor) {
+        if (actor != null && !actor.isBlank()) {
+            throw new UnsupportedOperationException("this ModelOperations cannot carry an actor");
+        }
+    }
+
     // ── Read ────────────────────────────────────────────────────────────────────
 
     /** @see ModelService#listModels() */

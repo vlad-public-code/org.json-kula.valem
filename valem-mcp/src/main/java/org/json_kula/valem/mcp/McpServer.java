@@ -81,6 +81,7 @@ public class McpServer {
 
     private static final String SERVER_NAME    = "valem";
     private static final String SERVER_VERSION = "1.0.0";
+    private static final org.slf4j.Logger log = org.slf4j.LoggerFactory.getLogger(McpServer.class);
 
     // JSON-RPC 2.0 error codes.
     private static final int PARSE_ERROR         = -32700;
@@ -139,9 +140,39 @@ public class McpServer {
 
     /** Embeddable: drive this server over any stream pair (stdio in {@code main}, a pipe in tests). */
     public McpServer(ModelOperations service, ObjectMapper mapper) {
+        this(service, mapper, List.of());
+    }
+
+    /**
+     * As above, plus {@link McpToolProvider}s supplied by the host (for example Spring beans). Providers listed
+     * through {@link java.util.ServiceLoader} are always included; one supplied here whose class is also
+     * discovered is registered once. A tool-name clash throws {@link IllegalStateException}.
+     */
+    public McpServer(ModelOperations service, ObjectMapper mapper, List<McpToolProvider> extraProviders) {
+        this(service, mapper, extraProviders, true);
+    }
+
+    /**
+     * @param strictProviders {@code true}: a provider that throws or is invalid fails construction (startup, stdio).
+     *                        {@code false}: that provider is skipped with a WARN for this server only (each hosted session).
+     */
+    McpServer(ModelOperations service, ObjectMapper mapper, List<McpToolProvider> extraProviders,
+              boolean strictProviders) {
         this.mapper    = mapper;
         this.service   = service;
-        this.tools     = new ToolRegistry(service, mapper);
+        List<McpToolProvider> all = new java.util.ArrayList<>();
+        List<McpToolProvider> candidates = new java.util.ArrayList<>(extraProviders);
+        candidates.addAll(ToolRegistry.discoverProviders());
+        for (McpToolProvider candidate : candidates) {
+            boolean dup = all.stream().anyMatch(p -> p.getClass() == candidate.getClass());
+            if (dup) {
+                log.warn("MCP: two instances of tool provider {} were supplied (for example a bean and a "
+                        + "ServiceLoader entry); only the first is used", candidate.getClass().getName());
+            } else {
+                all.add(candidate);
+            }
+        }
+        this.tools     = new ToolRegistry(service, mapper, all, strictProviders);
         this.resources = new ResourceRegistry(mapper);
         this.cardTools = new ModelCardTools(new StatelessRunner(), mapper);
         this.storedCards = new StoredModelCards(service, cardTools, mapper);

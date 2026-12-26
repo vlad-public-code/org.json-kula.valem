@@ -29,8 +29,25 @@ public final class McpHttpSession {
     private final BlockingQueue<JsonNode> outbox = new LinkedBlockingQueue<>();
 
     public McpHttpSession(String id, ModelOperations service, ObjectMapper mapper) {
+        this(id, service, mapper, java.util.List.of());
+    }
+
+    /**
+     * As above, with host-supplied {@link McpToolProvider}s (for example Spring beans). This is the per-session
+     * form: a provider whose {@code tools()} throws, or whose tools are invalid, is skipped with a WARN so the
+     * built-in tools and the other providers keep working. Use the {@code strictProviders} overload to verify
+     * providers at startup.
+     */
+    public McpHttpSession(String id, ModelOperations service, ObjectMapper mapper,
+                          java.util.List<McpToolProvider> providers) {
+        this(id, service, mapper, providers, false);
+    }
+
+    /** @param strictProviders {@code true} to fail (throw) on a bad provider instead of skipping it - the startup check */
+    public McpHttpSession(String id, ModelOperations service, ObjectMapper mapper,
+                          java.util.List<McpToolProvider> providers, boolean strictProviders) {
         this.id = id;
-        this.server = new McpServer(service, mapper);
+        this.server = new McpServer(service, mapper, providers, strictProviders);
         this.server.setNotificationSink(outbox::add);
     }
 

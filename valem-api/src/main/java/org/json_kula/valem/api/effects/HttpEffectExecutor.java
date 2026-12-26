@@ -44,7 +44,7 @@ public class HttpEffectExecutor extends EffectShell {
     private void run(String modelId, EffectRequest.Server s) {
         long start = startTimer();
         try {
-            setPhase(modelId, s.statusPath(), s.dedupeKey(), "in_flight", null);
+            setPhase(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), "in_flight", null);
             URI uri = guard.check(s.url());   // config error — never retried
 
             HttpRequest.BodyPublisher body = s.body() != null
@@ -79,7 +79,7 @@ public class HttpEffectExecutor extends EffectShell {
                         JsonataBindings bindings = new JsonataBindings()
                                 .bindValue("response", response)
                                 .bindValue("status", mapper.getNodeFactory().numberNode(status));
-                        Map<String, JsonNode> values = evalResponseSet(s.responseSet(), mapper.nullNode(), bindings);
+                        Map<String, JsonNode> values = evalResponseSet(s.responseSet(), currentState(modelId), bindings);
                         applyFoldback(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), values);
                         recordSuccess("server", start);
                         return;
@@ -93,12 +93,12 @@ public class HttpEffectExecutor extends EffectShell {
                     if (e instanceof InterruptedException) Thread.currentThread().interrupt();
                 }
             }
-            setPhase(modelId, s.statusPath(), s.dedupeKey(), "failed", lastError);
+            setPhase(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), "failed", lastError);
             recordFailure("server", start);
 
         } catch (Exception e) {
             log.warn("http effect '{}' on model '{}' failed: {}", s.effectId(), modelId, e.toString());
-            setPhase(modelId, s.statusPath(), s.dedupeKey(), "failed", e.getMessage());
+            setPhase(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), "failed", e.getMessage());
             recordFailure("server", start);
         }
     }

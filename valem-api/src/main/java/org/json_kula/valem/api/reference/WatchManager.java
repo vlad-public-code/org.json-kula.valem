@@ -8,6 +8,7 @@ import org.json_kula.jsonata_jvm.JsonataBindings;
 import org.json_kula.valem.core.engine.EffectRequest;
 import org.json_kula.valem.core.engine.ExpressionCache;
 import org.json_kula.valem.service.ModelService;
+import org.json_kula.valem.service.WriteSources;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -84,7 +85,7 @@ public class WatchManager {
                 writes.put(w.statusPath() + ".phase", TextNode.valueOf("applied"));
                 writes.put(w.statusPath() + ".at", TextNode.valueOf(Instant.now().toString()));
             }
-            if (!writes.isEmpty()) service.mutate(w.sourceId(), writes);
+            if (!writes.isEmpty()) service.mutate(w.sourceId(), writes, null, WriteSources.WATCH);
         } catch (Exception e) {
             log.warn("watch fold {}->{} failed: {}", w.targetId(), w.sourceId(), e.toString());
         }

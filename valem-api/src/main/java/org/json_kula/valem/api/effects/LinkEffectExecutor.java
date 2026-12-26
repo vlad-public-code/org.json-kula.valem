@@ -56,11 +56,11 @@ public class LinkEffectExecutor extends EffectShell {
     private void run(String modelId, EffectRequest.Server s) {
         long start = startTimer();
         try {
-            setPhase(modelId, s.statusPath(), s.dedupeKey(), "in_flight", null);
+            setPhase(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), "in_flight", null);
 
             Optional<ModelLink> link = resolver.resolveLink(s.targetRef());
             if (link.isEmpty()) {
-                setPhase(modelId, s.statusPath(), s.dedupeKey(), "failed", "target_unresolved");
+                setPhase(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), "failed", "target_unresolved");
                 recordFailure("link", start);
                 return;
             }
@@ -76,19 +76,19 @@ public class LinkEffectExecutor extends EffectShell {
             } else {
                 Map<String, JsonNode> writes = new LinkedHashMap<>();
                 writes.put(s.targetPath(), s.targetBody() != null ? s.targetBody() : mapper.nullNode());
-                ModelLink.MutationReply reply = target.mutate(writes);
+                ModelLink.MutationReply reply = target.mutate(writes, modelId);
                 response = reply.result() != null ? reply.result() : mapper.nullNode();
             }
 
             JsonataBindings bindings = new JsonataBindings().bindValue("response", response);
-            Map<String, JsonNode> values = evalResponseSet(s.responseSet(), mapper.nullNode(), bindings);
+            Map<String, JsonNode> values = evalResponseSet(s.responseSet(), currentState(modelId), bindings);
             applyFoldback(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), values);
             recordSuccess("link", start);
 
         } catch (Exception e) {
             String code = errorCode(e);
             log.warn("link effect '{}' on model '{}' failed [{}]: {}", s.effectId(), modelId, code, e.toString());
-            setPhase(modelId, s.statusPath(), s.dedupeKey(), "failed", code + ": " + e.getMessage());
+            setPhase(modelId, s.effectId(), s.statusPath(), s.dedupeKey(), "failed", code + ": " + e.getMessage());
             recordFailure("link", start);
         }
     }
@@ -105,6 +105,7 @@ public class LinkEffectExecutor extends EffectShell {
             case org.json_kula.valem.core.engine.SchemaViolationException s -> "target_rejected";
             case org.json_kula.valem.service.MutationQueueFullException q -> "target_busy";
             case org.json_kula.valem.service.ModelNotFoundException n -> "target_unresolved";
+            case org.json_kula.valem.service.AuthorizationDeniedException a -> "target_forbidden";
             default -> "transport_error";
         };
     }

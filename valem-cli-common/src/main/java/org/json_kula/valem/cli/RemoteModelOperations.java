@@ -79,6 +79,39 @@ public final class RemoteModelOperations implements ModelOperations,
         return outcome(call(() -> client.patch(id, patchDoc)));
     }
 
+    @Override
+    public ModelService.MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor) {
+        return outcome(call(() -> client.withActor(actor).mutate(id, mutations)));
+    }
+
+    @Override
+    public ModelService.MutationOutcome patchMutate(String id, JsonNode patchDoc, String actor) {
+        return outcome(call(() -> client.withActor(actor).patch(id, patchDoc)));
+    }
+
+    @Override
+    public void createModel(ModelSpec spec, String actor) {
+        JsonNode specNode = mapper.valueToTree(spec);
+        call(() -> client.withActor(actor).createModel(specNode));
+    }
+
+    @Override
+    public void restore(String id, Snapshot snapshot, String actor) {
+        JsonNode snapNode = mapper.valueToTree(snapshot);
+        call(() -> { client.withActor(actor).restore(id, snapNode); return null; });
+    }
+
+    @Override
+    public ModelSpec evolveSpec(String id, SpecEvolution evolution, String actor) {
+        JsonNode evolutionNode = mapper.valueToTree(evolution);
+        return treeTo(call(() -> client.withActor(actor).evolveSpec(id, evolutionNode)), ModelSpec.class);
+    }
+
+    @Override
+    public void deleteModel(String id, String actor) {
+        call(() -> { client.withActor(actor).deleteModel(id); return null; });
+    }
+
     // ── Read ────────────────────────────────────────────────────────────────────
 
     @Override
@@ -246,6 +279,14 @@ public final class RemoteModelOperations implements ModelOperations,
             } catch (Exception ignore) {
                 // Fall through to a plain message if the violations payload is unexpected.
             }
+        }
+        // A 403 from the authorization hook carries {"error":"Forbidden","reason":{code,message,path?}}.
+        if (e.status() == 403 && body != null && body.has("reason")) {
+            JsonNode r = body.get("reason");
+            return new org.json_kula.valem.service.AuthorizationDeniedException(null, null,
+                    new org.json_kula.valem.service.AuthorizationDecision.Reason(
+                            r.path("code").asText(null), r.path("message").asText(""),
+                            r.hasNonNull("path") ? r.get("path").asText() : null));
         }
         return new RemoteOperationException(e.status(), extractMessage(body, e.body()));
     }

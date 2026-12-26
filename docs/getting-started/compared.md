@@ -102,7 +102,7 @@ document. The differences are what an application needs from it:
 - **API and concurrency.** Mutations are serialised per model and broadcast over WebSocket; agents
   connect over [MCP]({% link deployment/mcp-server.md %}).
 - **History.** Committed changes are logged and replayable, and with an audit store configured
-  they land in a hash-chained, tamper-evident audit trail.
+  they land in a hash-chained, hash-chained audit trail.
 
 **Pick a spreadsheet when** a person will do the editing and nothing else needs to call it.
 

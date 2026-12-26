@@ -39,6 +39,40 @@ mutate, and evolve **every** field of every model. Field-level RBAC (`fieldAcces
 read/write roles) was removed — it was self-asserted and never an enforced boundary. See
 [configuration.md](configuration.md) for the access gate.
 
+What the core offers instead is two small seams, not an authorization system: an opaque **actor** on writes
+(REST header `X-Valem-Actor`, MCP argument `actor`) recorded in the audit, and an **`AuthorizationHook`** an
+embedder installs to refuse writes (403 with a structured reason). **Valem does not authenticate the actor.**
+Anyone who can reach the API can claim any actor, so a trusted reverse proxy or auth filter must set or
+overwrite the header and strip client-supplied copies. See
+[Actor and authorization hook](../extending/actor-and-authorization.md).
+
+## Audit trail integrity
+
+The audit trail is **hash-chained, not tamper-proof**. Each record carries `prevHash` and
+`hash = SHA-256(prevHash + "\n" + canonical(record))`; `GET /models/{id}/audit/verify` recomputes the chain.
+
+What the chain **does** show: that records in the middle of the trail were not edited, removed, reordered or
+inserted *without* also recomputing every later hash. An accidental corruption or a naive edit shows up as a
+broken link at a specific `sequence`.
+
+What it does **not** prove:
+
+- **The hash is unkeyed.** There is no secret. Anyone who can write the store can rewrite a record and recompute
+  every hash after it; the result verifies as valid.
+- **There is no external anchor.** Nothing outside the store pins what the head of the chain was. Truncating the
+  tail (dropping the newest records) or rewriting the last record(s) leaves a chain that is internally consistent,
+  so `verify` reports `valid: true`.
+- **It says nothing about who wrote a record.** The `actor` field is whatever the caller claimed (see above), and
+  it is part of the hash only so that changing it later is detected.
+
+Recommended mitigation (guidance, not implemented in core): **publish or sign the chain head externally**. On a
+schedule, or on each write you care about, read the newest record's `(sequence, hash)` and store it somewhere the
+audit store's operator cannot rewrite: a signed log line in a separate system, a write-once bucket, a transparency
+log, or a signature with a key held outside the deployment. To verify, compare the externally held
+`(sequence, hash)` with the record now at that `sequence` and run `verify` from genesis. That closes tail
+truncation and last-record rewrites, which the chain alone cannot. A keyed chain (HMAC with a key the store
+operator does not hold) is the stronger option and is a possible future change; it is not done today.
+
 ## WebSocket
 
 The handshake is authenticated by a query-param token (browsers cannot set headers on the WS

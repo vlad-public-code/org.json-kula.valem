@@ -79,7 +79,7 @@ Once review is out of the loop, spec authorship opens up:
 | Gate a merge mechanically | `validate_spec` + `GET /models/{id}/verification` — a green/amber consistency report, cached per spec version |
 | Ship a rule change without a release | `evolve_spec` with `expectedVersion` and a schema check that refuses to strand existing data |
 | Keep invariants out of reach of the author | `constraints` with `rollback`/`flag` — enforced by the runtime, not promised by the spec |
-| See what the core did in production | `explain` traces + the durable, tamper-evident [audit trail]({% link deployment/operations.md %}) |
+| See what the core did in production | `explain` traces + the durable, hash-chained [audit trail]({% link deployment/operations.md %}) |
 | Keep the shell thin and pluggable | Effects declared as data; executors live in the shell; custom kinds are a drop-in jar |
 
 ## What review is still for

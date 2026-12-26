@@ -260,6 +260,38 @@ final class SandboxSessionModelOperations implements ModelOperations, BrowserPai
     }
 
     @Override
+    public ModelService.MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor) {
+        return requireDelegate().mutate(toServer(id), mutations, actor);
+    }
+
+    @Override
+    public ModelService.MutationOutcome patchMutate(String id, JsonNode patchDoc, String actor) {
+        return requireDelegate().patchMutate(toServer(id), patchDoc, actor);
+    }
+
+    @Override
+    public void createModel(ModelSpec spec, String actor) {
+        requireDelegate().createModel(spec, actor);
+    }
+
+    @Override
+    public void restore(String id, Snapshot snapshot, String actor) {
+        Snapshot translated = new Snapshot(toServer(snapshot.modelId()), snapshot.modelVersion(),
+                snapshot.baseDoc(), snapshot.derivedCache(), snapshot.metaCache());
+        requireDelegate().restore(toServer(id), translated, actor);
+    }
+
+    @Override
+    public ModelSpec evolveSpec(String id, SpecEvolution evolution, String actor) {
+        return withTranslatedId(requireDelegate().evolveSpec(toServer(id), evolution, actor));
+    }
+
+    @Override
+    public void deleteModel(String id, String actor) {
+        requireDelegate().deleteModel(toServer(id), actor);
+    }
+
+    @Override
     public List<String> listModels() {
         List<String> all = requireDelegate().listModels();
         String ns = namespaceId;

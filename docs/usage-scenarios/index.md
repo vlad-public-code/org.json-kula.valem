@@ -28,7 +28,7 @@ In every one of them, the same three properties are doing the work:
 - **Invariants are enforced at the boundary.** A `rollback` constraint refuses the mutation; a `flag`
   constraint records the violation. Neither is something a caller can forget to check.
 - **Everything is explainable.** Each derivation and constraint evaluation is traceable, and the
-  optional durable audit trail is tamper-evident.
+  optional durable audit trail is hash-chained.
 
 ## How they combine
 

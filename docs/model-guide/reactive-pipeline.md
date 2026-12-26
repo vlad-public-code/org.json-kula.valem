@@ -70,7 +70,7 @@ Two levels of history, deliberately:
 | | Scope | Where |
 |---|---|---|
 | `explain` / `get_history` | Bounded in-memory ring buffer (500 records) of recent evaluations | Always on |
-| Audit trail | One durable, append-only record per committed cycle, with a tamper-evident hash chain | Opt-in — see [Persistence & operations]({% link deployment/operations.md %}) |
+| Audit trail | One durable, append-only record per committed cycle, with a hash chain | Opt-in — see [Persistence & operations]({% link deployment/operations.md %}) |
 
 The audit trail is the queryable superset: mutations, derived updates, traces, flagged constraints,
 dispatched effect ids, the `source` (`client` / `patch` / `foldback`), and a per-model sequence

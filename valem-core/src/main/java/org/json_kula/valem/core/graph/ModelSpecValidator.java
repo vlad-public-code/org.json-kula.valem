@@ -6,6 +6,9 @@ import org.json_kula.valem.core.engine.TestCaseRunner;
 import org.json_kula.valem.core.engine.spi.EffectKind;
 import org.json_kula.valem.core.engine.spi.EffectKindRegistry;
 import org.json_kula.valem.core.engine.spi.EffectValidationContext;
+import org.json_kula.valem.core.engine.spi.SpecValidationContext;
+import org.json_kula.valem.core.engine.spi.SpecValidatorExtension;
+import org.json_kula.valem.core.engine.spi.SpecValidatorExtensionRegistry;
 import org.json_kula.valem.core.model.ConstraintSpec;
 import org.json_kula.valem.core.model.DefaultValueSpec;
 import org.json_kula.valem.core.model.DerivationSpec;
@@ -114,7 +117,58 @@ public final class ModelSpecValidator {
             }
         }
 
+        runExtensions(spec, cache, findings);
+
         return new ValidationResult(List.copyOf(findings));
+    }
+
+    /** Runs registered SpecValidatorExtensions after the built-in checks; never throws. */
+    private static void runExtensions(ModelSpec spec, ExpressionCache cache, List<ValidationError> out) {
+        List<SpecValidatorExtension> exts = SpecValidatorExtensionRegistry.get().extensions();
+        // An unclaimed top-level key is a typo until some extension says otherwise (this restores the
+        // strict-parse behaviour that capturing unknown keys in ModelSpec.extensions would lose).
+        java.util.Set<String> claimed = new java.util.HashSet<>();
+        for (SpecValidatorExtension e : exts) {
+            try {
+                claimed.addAll(e.sections());
+            } catch (RuntimeException | LinkageError ex) {
+                String en;
+                try { en = e.name(); } catch (RuntimeException | LinkageError n) { en = e.getClass().getName(); }
+                out.add(error("extensions", "Validator extension '" + en + "' failed in sections(): "
+                        + ex.getClass().getSimpleName()
+                        + (ex.getMessage() != null ? " - " + ex.getMessage() : "")));
+            }
+        }
+        for (String key : spec.extensions().keySet()) {
+            if (!claimed.contains(key)) {
+                out.add(error(key, "Unknown top-level key '" + key + "' - not a ModelSpec field and not "
+                        + "claimed by any registered SpecValidatorExtension (check for a typo)"));
+            }
+        }
+        if (exts.isEmpty()) return;
+        SpecValidationContext ctx = new SpecValidationContext() {
+            @Override public ModelSpec spec() { return spec; }
+            @Override public java.util.Optional<String> compileError(String expr) {
+                List<ValidationError> tmp = new ArrayList<>();
+                ModelSpecValidator.validateExpr(expr, "", cache, tmp);
+                return tmp.isEmpty() ? java.util.Optional.empty()
+                        : java.util.Optional.of(tmp.get(0).message());
+            }
+        };
+        for (SpecValidatorExtension ext : exts) {
+            String name;
+            try { name = ext.name(); } catch (RuntimeException | LinkageError e) { name = ext.getClass().getName(); }
+            try {
+                List<ValidationError> found = ext.validate(spec, ctx);
+                if (found != null) {
+                    for (ValidationError f : found) if (f != null) out.add(f);
+                }
+            } catch (RuntimeException | LinkageError e) {
+                out.add(error("extensions", "Validator extension '" + name + "' failed: "
+                        + e.getClass().getSimpleName()
+                        + (e.getMessage() != null ? " - " + e.getMessage() : "")));
+            }
+        }
     }
 
     // ── Per-section checks ────────────────────────────────────────────────────

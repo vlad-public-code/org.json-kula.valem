@@ -60,6 +60,7 @@ section** — a spec that still carries a non-empty `actions` array is rejected 
 | `trigger` | yes | JSONata boolean over the merged document; the effect is considered when it evaluates `true` after a mutation. |
 | `dedupeKey` | no | JSONata expression producing the effect's **edge key**: the effect re-fires only when this value *transitions* (edge-triggered, not level-triggered). Also the key for the fold-back compare-and-swap — an in-flight effect whose key changed is superseded or cancelled rather than applied stale. |
 | `statusPath` | no | Canonical address of the I/O status sub-document the runtime maintains for this effect (`{phase, key, at, error}`), driving the `pending → in_flight → applied \| failed \| cancelled` state machine and the in-flight guard. |
+| `config` | no | Free-form JSON owned by the effect's **kind**: a plugin `EffectKind` reads it (`EffectSpec.config()`) in `validate`/`resolve` and may carry it to its executor in `EffectRequest.Plugin.params`. The built-in kinds ignore it. Serialized only when present. |
 | `response.set` | server/llm/timer | Map of canonical JSON Path target → JSONata expression; how the executor's result **folds back** into state as an ordinary mutation. For `server` and `llm`, `$response` is bound to the parsed response/completion; for `timer`, the expressions are evaluated at fire time against current state. |
 
 **`executor: "caller"`** — pure, no egress; surfaced as `dispatchedEffects` in the mutation response:

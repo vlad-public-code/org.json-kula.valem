@@ -33,11 +33,16 @@ import java.util.concurrent.TimeUnit;
  * broadcasts) for no observer. When a client (re)connects the pause is lifted and
  * {@link ModelService#reconcileEffects} re-drives any effect still {@code in_flight}, which naturally
  * re-arms the timer exactly like crash recovery re-drives a cold-loaded model. A model that has never
- * been WS-watched is not paused, so headless (REST-only) use keeps its timers running.
+ * been WS-watched is not paused, so headless (REST-only) use keeps its timers running. With
+ * {@code valem.effects.timer.pause-when-unwatched=false} nothing is ever paused: a deadline fires with no observer.
  */
 public class TimerEffectExecutor extends EffectShell implements ModelSubscriptionListener {
 
     private final ScheduledExecutorService scheduler;
+
+    // true (the default): an unwatched model stops firing timers (see the class comment). false: timers keep firing with no
+    // WebSocket subscriber, for deployments where a deadline must fire unattended (no observer is needed for it to matter).
+    private final boolean pauseWhenUnwatched;
 
     // modelId -> not-yet-fired scheduled tasks, so a last-unsubscribe can cancel them without touching
     // the effect's statusPath (an in_flight effect looks "stuck" to reconcileEffects() and re-arms).
@@ -49,7 +54,12 @@ public class TimerEffectExecutor extends EffectShell implements ModelSubscriptio
     private final Set<String> pausedModels = ConcurrentHashMap.newKeySet();
 
     public TimerEffectExecutor(ModelService service, EffectMetrics metrics) {
+        this(service, metrics, true);
+    }
+
+    public TimerEffectExecutor(ModelService service, EffectMetrics metrics, boolean pauseWhenUnwatched) {
         super(service, metrics);
+        this.pauseWhenUnwatched = pauseWhenUnwatched;
         this.scheduler = Executors.newScheduledThreadPool(2, r -> {
             Thread t = new Thread(r, "effect-timer");
             t.setDaemon(true);
@@ -63,7 +73,7 @@ public class TimerEffectExecutor extends EffectShell implements ModelSubscriptio
         if (t.fireAtEpochMillis() == null && t.delayMillis() == null) {
             scheduler.execute(() -> {
                 long start = startTimer();
-                setPhase(modelId, t.statusPath(), t.dedupeKey(), "failed", "timer has no 'at' or 'afterMs'");
+                setPhase(modelId, t.effectId(), t.statusPath(), t.dedupeKey(), "failed", "timer has no 'at' or 'afterMs'");
                 recordFailure("timer", start);
             });
             return;
@@ -74,7 +84,7 @@ public class TimerEffectExecutor extends EffectShell implements ModelSubscriptio
         delay = Math.max(0, delay);
 
         // Mark in_flight (scheduled) so the guard does not re-arm this timer on later mutations.
-        scheduler.execute(() -> setPhase(modelId, t.statusPath(), t.dedupeKey(), "in_flight", null));
+        scheduler.execute(() -> setPhase(modelId, t.effectId(), t.statusPath(), t.dedupeKey(), "in_flight", null));
 
         // Paused (no subscriber): leave the effect in_flight so a reconnect's reconcile re-arms it,
         // but do not schedule a fire nobody would observe.
@@ -116,13 +126,14 @@ public class TimerEffectExecutor extends EffectShell implements ModelSubscriptio
             recordSuccess("timer", start);
         } catch (Exception e) {
             log.warn("timer effect '{}' on model '{}' failed: {}", t.effectId(), modelId, e.toString());
-            setPhase(modelId, t.statusPath(), t.dedupeKey(), "failed", e.getMessage());
+            setPhase(modelId, t.effectId(), t.statusPath(), t.dedupeKey(), "failed", e.getMessage());
             recordFailure("timer", start);
         }
     }
 
     @Override
     public void onLastUnsubscribe(String modelId) {
+        if (!pauseWhenUnwatched) return;   // timers fire regardless of observers
         // Mark paused first so an in-flight re-arm (a concurrent submit) skips scheduling, then cancel
         // whatever is already pending.
         pausedModels.add(modelId);
@@ -139,6 +150,7 @@ public class TimerEffectExecutor extends EffectShell implements ModelSubscriptio
 
     @Override
     public void onFirstSubscriber(String modelId) {
+        if (!pauseWhenUnwatched) return;   // nothing was paused, so nothing to re-arm
         pausedModels.remove(modelId);
         // Re-drive off the WS handshake thread: reconcileEffects acquires the model lock, which a
         // long-running mutation may hold, and blocking WS connection establishment on it must be avoided.

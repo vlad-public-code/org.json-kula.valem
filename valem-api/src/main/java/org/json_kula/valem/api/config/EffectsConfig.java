@@ -70,8 +70,9 @@ public class EffectsConfig {
     }
 
     @Bean
-    public TimerEffectExecutor timerEffectExecutor(ModelService modelService, EffectMetrics effectMetrics) {
-        return new TimerEffectExecutor(modelService, effectMetrics);
+    public TimerEffectExecutor timerEffectExecutor(ModelService modelService, EffectMetrics effectMetrics,
+            @Value("${valem.effects.timer.pause-when-unwatched:true}") boolean pauseWhenUnwatched) {
+        return new TimerEffectExecutor(modelService, effectMetrics, pauseWhenUnwatched);
     }
 
     @Bean

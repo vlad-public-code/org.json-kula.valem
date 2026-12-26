@@ -129,6 +129,7 @@ Two mitigations, both worth applying together on a hosted deployment:
 | `valem.effects.allow-insecure-http` | `false` | Permit cleartext `http` egress for the built-in `server` effect. Independent of `allow-private-ips`; enabling private-IP access alone no longer implies http. A dev pointing at a plain-http loopback stub sets both. |
 | `valem.effects.allowed-hosts` | *(blank = any public host)* | Comma-separated allowlist of destination hostnames the built-in `server` effect may call. Blank imposes no host restriction beyond the SSRF address checks. |
 | `valem.effects.max-response-bytes` | `1048576` (1 MB) | Max response size the built-in `server` effect will fold back. Not enforced for plugin kinds. |
+| `valem.effects.timer.pause-when-unwatched` | `true` | When the last WebSocket subscriber of a model leaves, its pending timers pause until a client returns. Set `false` when a deadline must fire with nobody watching. A model that was never watched is not paused either way. |
 | `valem.effects.kinds.enabled` | *(unset = all)* | Comma-separated allowlist of active effect executor kinds — built-in (`caller`/`server`/`llm`/`timer`) and any `EffectKind`/`EffectExecutor` discovered via `ServiceLoader` (e.g. `valem-effects-noop`). A spec selecting an unlisted/unknown kind is rejected at validation. Unset/empty = every discovered kind enabled. |
 
 See [security-model.md](security-model.md) for the egress-guard scope caveat on plugin kinds.
@@ -188,7 +189,7 @@ bounded in-memory `explain` ring buffer, queried via `GET /models/{id}/audit`. I
 compacted** (unlike the state mutation log). `none` disables retention (the default when state is
 ephemeral); `filesystem` writes `{persistence-dir}/{id}/audit.jsonl` and survives restarts;
 `postgres`/`mongodb` store one hash-chained row/document per cycle in `ss_audit` (apply the Postgres
-DDL in `db/migration/V1__init.sql`). The trail is **tamper-evident** — every record is SHA-256
+DDL in `db/migration/V1__init.sql`). The trail is **hash-chained** (an integrity check, not tamper-proof: see [Audit trail integrity](security-model.md#audit-trail-integrity)) — every record is SHA-256
 hash-chained to its predecessor, and `GET /models/{id}/audit/verify` reports the first
 altered/reordered/deleted record.
 

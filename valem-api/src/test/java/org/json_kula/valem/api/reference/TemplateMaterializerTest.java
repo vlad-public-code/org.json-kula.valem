@@ -104,4 +104,34 @@ class TemplateMaterializerTest {
         ModelSpec plain = spec(TEMPLATE);
         assertThat(materializer.materialize(plain)).isSameAs(plain);
     }
+
+    @Test
+    void branchKeepsTemplateExtensionsAndOverlayWinsPerKey() throws Exception {
+        org.json_kula.valem.core.engine.spi.SpecValidatorExtensionRegistry.configure(List.of(
+                new org.json_kula.valem.core.engine.spi.SpecValidatorExtension() {
+            @Override public java.util.Set<String> sections() { return java.util.Set.of("keep", "both", "extra"); }
+            @Override public List<org.json_kula.valem.core.graph.ModelSpecValidator.ValidationError> validate(
+                    ModelSpec spec, org.json_kula.valem.core.engine.spi.SpecValidationContext ctx) { return List.of(); }
+        }));
+        try {
+            extensionsBody();
+        } finally {
+            org.json_kula.valem.core.engine.spi.SpecValidatorExtensionRegistry.configure(
+                    List.<org.json_kula.valem.core.engine.spi.SpecValidatorExtension>of());
+        }
+    }
+
+    private void extensionsBody() throws Exception {
+        service.createModel(spec("""
+            {"id": "xbase", "version": "1.0.0", "schema": {"type": "object"},
+             "keep": {"from": "base"}, "both": {"from": "base"}}
+            """));
+        ModelSpec effective = materializer.materialize(spec("""
+            {"id": "xbranch", "version": "1.0.0", "schema": {},
+             "template": {"ref": "xbase"}, "both": {"from": "overlay"}, "extra": 1}
+            """));
+        assertThat(effective.extensions().keySet()).containsExactlyInAnyOrder("keep", "both", "extra");
+        assertThat(effective.extensions().get("keep").get("from").asText()).isEqualTo("base");
+        assertThat(effective.extensions().get("both").get("from").asText()).isEqualTo("overlay");
+    }
 }

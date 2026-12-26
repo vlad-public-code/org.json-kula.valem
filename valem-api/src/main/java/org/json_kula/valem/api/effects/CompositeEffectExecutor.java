@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.node.TextNode;
 import org.json_kula.valem.api.authz.EffectApprovalRegistry;
 import org.json_kula.valem.core.engine.EffectRequest;
 import org.json_kula.valem.service.ModelService;
+import org.json_kula.valem.service.WriteSources;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -103,7 +104,7 @@ public class CompositeEffectExecutor implements ModelService.EffectExecutor {
         m.put(statusPath + ".error", TextNode.valueOf("no_executor_for_kind:" + p.kind()));
         m.put(statusPath + ".at", TextNode.valueOf(Instant.now().toString()));
         try {
-            service.mutate(modelId, m);
+            service.mutate(modelId, m, null, WriteSources.EFFECT_STATUS, null, p.effectId());
         } catch (Exception e) {
             log.warn("could not mark plugin effect '{}' unroutable on '{}': {}",
                     p.effectId(), modelId, e.toString());
@@ -124,7 +125,7 @@ public class CompositeEffectExecutor implements ModelService.EffectExecutor {
         m.put(statusPath + ".error", TextNode.valueOf("effect_approval_required"));
         m.put(statusPath + ".at", TextNode.valueOf(Instant.now().toString()));
         try {
-            service.mutate(modelId, m);
+            service.mutate(modelId, m, null, WriteSources.EFFECT_STATUS, null, request.effectId());
         } catch (Exception e) {
             log.warn("could not mark effect '{}' pending-approval on '{}': {}",
                     request.effectId(), modelId, e.toString());

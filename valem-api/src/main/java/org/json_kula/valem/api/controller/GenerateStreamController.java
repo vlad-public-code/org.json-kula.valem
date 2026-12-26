@@ -136,7 +136,10 @@ public class GenerateStreamController {
     @PostMapping(path = "/models/{id}/spec/evolve/ai/stream",
                  produces = MediaType.TEXT_EVENT_STREAM_VALUE)
     public SseEmitter evolveAiStream(@PathVariable("id") String id,
+                                     @org.springframework.web.bind.annotation.RequestHeader(
+                                             value = ModelController.ACTOR_HEADER, required = false) String actorHeader,
                                      @RequestBody EvolveAiStreamRequest req) {
+        final String actor = ModelController.actorOf(actorHeader);   // 400 on a malformed actor
         if (specGenerator.isEmpty()) {
             log.warn("AI evolve stream requested for model={} but LLM is not configured", id);
             SseEmitter emitter = new SseEmitter(0L);
@@ -166,13 +169,16 @@ public class GenerateStreamController {
                         currentSpec, req.description(), includeView,
                         event -> sendProgress(emitter, event));
 
-                ModelSpec evolved = modelService.evolveSpec(id, evolution);
+                ModelSpec evolved = modelService.evolveSpec(id, evolution, actor);
                 log.info("AI evolve stream succeeded: modelId={} newVersion={}", id, evolved.version());
                 sendDone(emitter, Map.of("version", evolved.version(), "spec", evolved));
                 emitter.complete();
             } catch (LlmClient.LlmException e) {
                 log.warn("AI evolve stream: LLM failed for modelId={}: {}", id, e.getMessage());
                 sendError(emitter, e.getMessage());
+            } catch (org.json_kula.valem.service.AuthorizationDeniedException e) {
+                log.warn("AI evolve stream: write refused for modelId={}: {}", id, e.getMessage());
+                sendError(emitter, "Forbidden: " + e.getMessage());
             } catch (IllegalArgumentException e) {
                 log.warn("AI evolve stream: evolved spec invalid for modelId={}: {}", id, e.getMessage());
                 sendError(emitter, e.getMessage());

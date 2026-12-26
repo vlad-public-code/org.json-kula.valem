@@ -342,4 +342,15 @@ class EffectDispatcherTest {
         ModelState state = new ModelState(model, new InMemoryBlobStore());
         return new ModelRuntime(model, state);
     }
+
+    @Test
+    void sameKey_compares_numbers_by_value_and_others_by_equals() {
+        var nf = JsonNodeFactory.instance;
+        assertThat(EffectDispatcher.sameKey(nf.numberNode(1), nf.numberNode(1L))).isTrue();
+        assertThat(EffectDispatcher.sameKey(nf.numberNode(1L), nf.numberNode(1.0))).isTrue();
+        assertThat(EffectDispatcher.sameKey(nf.numberNode(2.5), nf.numberNode(new java.math.BigDecimal("2.50")))).isTrue();
+        assertThat(EffectDispatcher.sameKey(nf.numberNode(1), nf.numberNode(2))).isFalse();
+        assertThat(EffectDispatcher.sameKey(nf.textNode("1"), nf.numberNode(1))).isFalse();
+        assertThat(EffectDispatcher.sameKey(nf.textNode("a"), nf.textNode("a"))).isTrue();
+    }
 }
