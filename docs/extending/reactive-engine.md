@@ -42,6 +42,20 @@ stale**. This is unsupported. `ModelSpecValidator` makes a best-effort attempt t
 that reference no extractable path (or use known dynamic-lookup forms) so authors get a signal
 instead of silent staleness; when in doubt, restructure to use static paths.
 
+### Matching writes to reads
+A write names one concrete place (`$.items[1].qty`), while an expression reads through arrays without
+saying so (`$sum(items.qty)` reads `$.items.qty`). `PathConverter.overlaps` decides whether the two
+meet: one path contains the other, an array index matches a `[*]` or nothing, and a `[*]` matches any
+one segment or nothing. It errs towards re-evaluating.
+
+The compiler uses the same rule for derived values: a reader of `$.items` depends on a derived
+`$.items[*].lineTotal`, and a reader of `$.summary.total` on a derived `$.summary`. Such an edge is
+left out if it would close a cycle, so a per-element derivation may read its own array
+(`$count(items)`).
+
+`IncrementalMatchesFreshTest` checks the outcome: after a series of single-field edits, every
+expression must equal what a new model computes from the same document.
+
 ### Cycle detection
 Kahn's topological sort: if processed nodes < total nodes, a cycle exists.
 `DependencyGraph.CyclicDependencyException` reports the involved keys; `ModelSpecValidator`

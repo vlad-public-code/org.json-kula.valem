@@ -151,4 +151,38 @@ class PathConverterTest {
         assertThat(PathConverter.isCanonicalAddress("items[0].name")).isFalse();  // unrooted
         assertThat(PathConverter.isCanonicalAddress("")).isFalse();
     }
+
+    // ── overlaps ──────────────────────────────────────────────────────────────
+
+    @Test
+    void paths_overlap_when_one_contains_the_other() {
+        assertThat(overlap("$.a.b", "$.a.b")).isTrue();
+        assertThat(overlap("$.a", "$.a.b.c")).isTrue();
+        assertThat(overlap("$.a.b", "$.a.c")).isFalse();
+        assertThat(overlap("$.gate", "$.gate2")).isFalse();
+    }
+
+    @Test
+    void an_array_index_matches_a_wildcard_or_nothing() {
+        assertThat(overlap("$.items.qty", "$.items[1].qty")).isTrue();
+        assertThat(overlap("$.items[*].qty", "$.items[1].qty")).isTrue();
+        assertThat(overlap("$.items[*].qty", "$.items[1].price")).isFalse();
+        assertThat(overlap("$.items.qty", "$.items[1].price")).isFalse();
+        assertThat(overlap("$.items[0].qty", "$.items[1].qty")).isFalse();
+        assertThat(overlap("$.rows.cells.v", "$.rows[2].cells[3].v")).isTrue();
+    }
+
+    @Test
+    void a_wildcard_matches_a_field_or_nothing() {
+        assertThat(overlap("$.m[*].v", "$.m.k1.v")).isTrue();
+        assertThat(overlap("$.o[*].xs.t", "$.o.xs[1].t")).isTrue();
+        assertThat(overlap("$.m[*].v", "$.other.k1.v")).isFalse();
+    }
+
+    private static boolean overlap(String a, String b) {
+        boolean result = PathConverter.overlaps(PathConverter.toSegments(a), PathConverter.toSegments(b));
+        assertThat(PathConverter.overlaps(PathConverter.toSegments(b), PathConverter.toSegments(a)))
+                .as("symmetric").isEqualTo(result);
+        return result;
+    }
 }

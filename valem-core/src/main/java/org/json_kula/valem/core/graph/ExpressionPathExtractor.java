@@ -57,127 +57,179 @@ public final class ExpressionPathExtractor {
         return Set.copyOf(paths);
     }
 
-    // ── Main walker ────────────────────────────────────────────────────────────
+    // ── Walker ────────────────────────────────────────────────────────────────
+    //
+    // Two mutually recursive functions share the work:
+    //   resolve(node, ctx) — records everything the node reads on the way (predicates, sort keys,
+    //                        arguments) and returns the path its RESULT comes from;
+    //   walk(node, ctx)    — resolve, then records the result path itself as read.
+    //
+    // ctx is the path of the value the node is evaluated against: "" is the document root. A field
+    // name inside a predicate, a mapped block or a function argument is relative to that context,
+    // so the context is threaded through every construct rather than reset to the root.
 
     /**
-     * @param prefix       accumulated path so far (empty string = top-level context)
-     * @param parentPrefix resolved prefix for {@code $parent} variable references
+     * The context of a value that has no document path of its own: a literal, a computed value, a
+     * variable. Its inputs were recorded, whole, when it was resolved, so fields read out of it add
+     * nothing and must not be mistaken for root-level fields.
      */
-    private static void walk(AstNode node, String prefix, String parentPrefix, Set<String> out) {
-        if (node == null) return;
+    private static final String COMPUTED = "\u0000";
 
+    private static void walk(AstNode node, String ctx, String parentPrefix, Set<String> out) {
+        if (node == null) return;
+        add(resolve(node, ctx, parentPrefix, out), out);
+    }
+
+    private static String resolve(AstNode node, String ctx, String parentPrefix, Set<String> out) {
         switch (node) {
 
-            case AstNode.FieldRef fr -> out.add(join(prefix, fr.name()));
+            case AstNode.FieldRef fr -> { return join(ctx, fr.name()); }
 
-            case AstNode.PathExpr pe -> walkPathSteps(pe.steps(), prefix, parentPrefix, out);
+            case AstNode.PathExpr pe -> { return resolvePath(pe.steps(), ctx, parentPrefix, out); }
 
-            case AstNode.WildcardStep ignored -> {
-                // Bare * means "all fields" — record the current array path if any
-                if (!prefix.isEmpty()) out.add(prefix + "[*]");
+            // Bare * means "all fields". At the root there is no path to record.
+            case AstNode.WildcardStep ignored -> { return ctx.isEmpty() ? COMPUTED : element(ctx); }
+
+            // ** reaches any depth, so it reads the whole subtree.
+            case AstNode.DescendantStep ignored -> { add(ctx, out); return COMPUTED; }
+
+            case AstNode.ParentStep ignored -> { return parentOf(ctx); }
+
+            case AstNode.ContextRef ignored -> { return ctx; }
+
+            // $$ is the document root, whatever the current context is.
+            case AstNode.RootRef ignored -> { return ""; }
+
+            // $const.vatRate, $lib.table, a locally bound $x: a value that lives outside the document,
+            // or one whose source was recorded where it was bound. Walking on would invent a phantom
+            // base field ("$const.monthlyFee" -> "$.monthlyFee") that nothing can ever write.
+            // $parent as the head of a path is handled in resolvePath.
+            case AstNode.VariableRef ignored -> { return COMPUTED; }
+
+            case AstNode.ArraySubscript as -> {
+                // source[N]: which element that is depends on the array itself
+                String source = resolve(as.source(), ctx, parentPrefix, out);
+                add(source, out);
+                walk(as.index(), element(source), parentPrefix, out);
+                return source;
             }
-
-            case AstNode.ArraySubscript as ->
-                // source[N]: source drives the dependency; numeric index is not a path
-                walk(as.source(), prefix, parentPrefix, out);
 
             case AstNode.PredicateExpr pe -> {
-                // source[predicate]: walk source, then predicate in its own scope
-                walk(pe.source(), prefix, parentPrefix, out);
-                walk(pe.predicate(), "", parentPrefix, out);
+                String source = resolve(pe.source(), ctx, parentPrefix, out);
+                switch (pe.predicate()) {
+                    case AstNode.WildcardStep ignored -> { }                  // items[*]
+                    case AstNode.NumberLiteral ignored -> {                   // items[0]
+                        add(source, out);
+                        return source;
+                    }
+                    // items[type = "x"]: evaluated with each element as its context, so its field
+                    // refs are element fields: "$.items[*].type", never a root-level "$.type".
+                    default -> walk(pe.predicate(), element(source), parentPrefix, out);
+                }
+                return element(source);
             }
 
-            case AstNode.ForceArray fa -> walk(fa.source(), prefix, parentPrefix, out);
+            case AstNode.ForceArray fa -> { return resolve(fa.source(), ctx, parentPrefix, out); }
 
-            case AstNode.Parenthesized p -> walk(p.inner(), prefix, parentPrefix, out);
+            case AstNode.Parenthesized p -> { return resolve(p.inner(), ctx, parentPrefix, out); }
+
+            case AstNode.Block blk -> {
+                String last = COMPUTED;
+                for (int i = 0; i < blk.expressions().size(); i++) {
+                    last = resolve(blk.expressions().get(i), ctx, parentPrefix, out);
+                    if (i < blk.expressions().size() - 1) add(last, out);
+                }
+                return last;
+            }
+
+            case AstNode.SortExpr se -> {
+                String source = resolve(se.source(), ctx, parentPrefix, out);
+                se.keys().forEach(k -> walk(k.key(), element(source), parentPrefix, out));
+                return source;
+            }
+
+            case AstNode.GroupByExpr gb -> {
+                String source = resolve(gb.source(), ctx, parentPrefix, out);
+                add(source, out);
+                gb.pairs().forEach(p -> {
+                    walk(p.key(),   element(source), parentPrefix, out);
+                    walk(p.value(), element(source), parentPrefix, out);
+                });
+                return COMPUTED;
+            }
+
+            // A binding step (@$e, #$i) does not move the context, but the bound variable can be
+            // read anywhere later, so whatever it is bound to counts as read.
+            case AstNode.ContextBinding ignored -> { add(ctx, out); return ctx; }
+            case AstNode.PositionBinding ignored -> { add(ctx, out); return ctx; }
 
             // Operators
             case AstNode.BinaryOp bo -> {
-                walk(bo.left(),  prefix, parentPrefix, out);
-                walk(bo.right(), prefix, parentPrefix, out);
+                walk(bo.left(),  ctx, parentPrefix, out);
+                walk(bo.right(), ctx, parentPrefix, out);
             }
 
-            case AstNode.UnaryMinus um -> walk(um.operand(), prefix, parentPrefix, out);
+            case AstNode.UnaryMinus um -> walk(um.operand(), ctx, parentPrefix, out);
 
             case AstNode.ElvisExpr ev -> {
-                walk(ev.left(),  "", parentPrefix, out);
-                walk(ev.right(), "", parentPrefix, out);
+                walk(ev.left(),  ctx, parentPrefix, out);
+                walk(ev.right(), ctx, parentPrefix, out);
             }
 
             case AstNode.CoalesceExpr co -> {
-                walk(co.left(),  "", parentPrefix, out);
-                walk(co.right(), "", parentPrefix, out);
+                walk(co.left(),  ctx, parentPrefix, out);
+                walk(co.right(), ctx, parentPrefix, out);
             }
 
             case AstNode.RangeExpr re -> {
-                walk(re.from(), "", parentPrefix, out);
-                walk(re.to(),   "", parentPrefix, out);
+                walk(re.from(), ctx, parentPrefix, out);
+                walk(re.to(),   ctx, parentPrefix, out);
             }
 
             case AstNode.ConditionalExpr ce -> {
-                walk(ce.condition(), "", parentPrefix, out);
-                walk(ce.then(),      "", parentPrefix, out);
-                if (ce.otherwise() != null) walk(ce.otherwise(), "", parentPrefix, out);
+                walk(ce.condition(), ctx, parentPrefix, out);
+                walk(ce.then(),      ctx, parentPrefix, out);
+                walk(ce.otherwise(), ctx, parentPrefix, out);
             }
 
             // Functions
             case AstNode.FunctionCall fc ->
-                fc.args().forEach(arg -> walk(arg, "", parentPrefix, out));
+                fc.args().forEach(arg -> walk(arg, ctx, parentPrefix, out));
 
             case AstNode.PartialApplication pa ->
-                pa.args().forEach(arg -> walk(arg, "", parentPrefix, out));
+                pa.args().forEach(arg -> walk(arg, ctx, parentPrefix, out));
 
             case AstNode.LambdaCall lc -> {
-                walk(lc.lambda().body(), "", parentPrefix, out);
-                lc.args().forEach(arg -> walk(arg, "", parentPrefix, out));
+                walk(lc.lambda().body(), ctx, parentPrefix, out);
+                lc.args().forEach(arg -> walk(arg, ctx, parentPrefix, out));
             }
 
-            case AstNode.Lambda lam -> walk(lam.body(), "", parentPrefix, out);
+            case AstNode.Lambda lam -> walk(lam.body(), ctx, parentPrefix, out);
 
-            // Blocks / bindings / constructors
-            case AstNode.Block blk ->
-                blk.expressions().forEach(e -> walk(e, prefix, parentPrefix, out));
+            case AstNode.VariableBinding vb -> walk(vb.value(), ctx, parentPrefix, out);
 
-            case AstNode.VariableBinding vb -> walk(vb.value(), "", parentPrefix, out);
-
+            // Constructors
             case AstNode.ObjectConstructor oc ->
                 oc.pairs().forEach(p -> {
-                    walk(p.key(),   "", parentPrefix, out);
-                    walk(p.value(), "", parentPrefix, out);
+                    walk(p.key(),   ctx, parentPrefix, out);
+                    walk(p.value(), ctx, parentPrefix, out);
                 });
 
             case AstNode.ArrayConstructor ac ->
-                ac.elements().forEach(e -> walk(e, "", parentPrefix, out));
+                ac.elements().forEach(e -> walk(e, ctx, parentPrefix, out));
 
-            // Sort / group / chain / transform
-            case AstNode.SortExpr se -> {
-                walk(se.source(), "", parentPrefix, out);
-                se.keys().forEach(k -> walk(k.key(), "", parentPrefix, out));
-            }
-
-            case AstNode.GroupByExpr gb -> {
-                walk(gb.source(), "", parentPrefix, out);
-                gb.pairs().forEach(p -> {
-                    walk(p.key(),   "", parentPrefix, out);
-                    walk(p.value(), "", parentPrefix, out);
-                });
-            }
-
+            // Chain / transform
             case AstNode.ChainExpr ce ->
-                ce.steps().forEach(s -> walk(s, "", parentPrefix, out));
+                ce.steps().forEach(s -> walk(s, ctx, parentPrefix, out));
 
             case AstNode.TransformExpr te -> {
-                walk(te.source(),  "", parentPrefix, out);
-                walk(te.pattern(), "", parentPrefix, out);
-                walk(te.update(),  "", parentPrefix, out);
-                if (te.delete() != null) walk(te.delete(), "", parentPrefix, out);
+                String source = resolve(te.source(), ctx, parentPrefix, out);
+                add(source, out);
+                walkTransform(te.pattern(), te.update(), te.delete(), source, parentPrefix, out);
             }
 
-            case AstNode.TransformLambda tl -> {
-                walk(tl.pattern(), "", parentPrefix, out);
-                walk(tl.update(),  "", parentPrefix, out);
-                if (tl.delete() != null) walk(tl.delete(), "", parentPrefix, out);
-            }
+            case AstNode.TransformLambda tl ->
+                walkTransform(tl.pattern(), tl.update(), tl.delete(), ctx, parentPrefix, out);
 
             // Leaf nodes — no field dependencies
             case AstNode.NumberLiteral     ignored -> {}
@@ -185,14 +237,7 @@ public final class ExpressionPathExtractor {
             case AstNode.BooleanLiteral    ignored -> {}
             case AstNode.NullLiteral       ignored -> {}
             case AstNode.RegexLiteral      ignored -> {}
-            case AstNode.ContextRef        ignored -> {}
-            case AstNode.RootRef           ignored -> {}
-            case AstNode.VariableRef       ignored -> {}
-            case AstNode.DescendantStep    ignored -> {}
-            case AstNode.ParentStep        ignored -> {}
             case AstNode.PartialPlaceholder ignored -> {}
-            case AstNode.ContextBinding    ignored -> {}
-            case AstNode.PositionBinding   ignored -> {}
 
             // jsonata-jvm-compiler 1.0.7 added this variant, and handling it is not a formality:
             // it is how the compiler stopped crashing in codegen on an expression it cannot
@@ -207,156 +252,87 @@ public final class ExpressionPathExtractor {
             // node, and that is worth keeping for the next new variant.
             case AstNode.DeferredError     ignored -> {}
         }
+        return COMPUTED;
     }
 
-    // ── Path-step walker ──────────────────────────────────────────────────────
-
-    /**
-     * Walks the steps of a {@link AstNode.PathExpr} sequentially, threading the
-     * accumulated path prefix from one step to the next.
-     *
-     * <p>A {@link AstNode.Parenthesized} or {@link AstNode.Block} step means
-     * "map over the current array elements" — the prefix gains {@code [*]} and
-     * inner FieldRefs produce paths like {@code order.items[*].qty}.
-     *
-     * <p>A {@link AstNode.VariableRef} with name {@code "parent"} resolves to
-     * {@code parentPrefix}, enabling expressions like {@code $parent.price} to be
-     * correctly mapped to {@code $.items[*].price} when the derivation path is
-     * {@code $.items[*].lineTotal}.
-     */
-    private static void walkPathSteps(List<AstNode> steps, String prefix,
+    /** {@code |pattern|update,delete|}: the update runs against each value the pattern matched. */
+    private static void walkTransform(AstNode pattern, AstNode update, AstNode delete, String ctx,
                                       String parentPrefix, Set<String> out) {
-        if (steps.isEmpty()) return;
-
-        AstNode head = steps.getFirst();
-        List<AstNode> tail = steps.subList(1, steps.size());
-
-        switch (head) {
-
-            case AstNode.FieldRef fr -> {
-                String next = join(prefix, fr.name());
-                if (tail.isEmpty()) out.add(next);
-                else walkPathSteps(tail, next, parentPrefix, out);
-            }
-
-            case AstNode.WildcardStep ignored -> {
-                String next = prefix + "[*]";
-                if (tail.isEmpty()) out.add(next);
-                else walkPathSteps(tail, next, parentPrefix, out);
-            }
-
-            case AstNode.VariableRef vr when "parent".equals(vr.name()) -> {
-                // $parent refers to the element at parentPrefix (e.g. "$.items[*]")
-                if (!tail.isEmpty()) walkPathSteps(tail, parentPrefix, parentPrefix, out);
-                // $parent alone produces no field-path dependency
-            }
-
-            case AstNode.VariableRef ignored -> {
-                // Any other variable head — $const.vatRate, $lib.table, a locally bound $x —
-                // navigates into a value that lives outside the document, so no step after it
-                // names a document path. Walking on would invent a phantom base field
-                // ("$const.monthlyFee" -> "$.monthlyFee") that nothing can ever write, which both
-                // pollutes the provenance graph and gives the derivation a dependency it does not
-                // have. ($$ is a RootRef, not a VariableRef, and still resolves to the document.)
-            }
-
-            case AstNode.PredicateExpr pe -> {
-                // source[predicate] as a path step — compute new prefix based on source + filter
-                String next = predicateStepPrefix(pe, prefix, parentPrefix, out);
-                if (tail.isEmpty()) out.add(next);
-                else walkPathSteps(tail, next, parentPrefix, out);
-            }
-
-            case AstNode.ArraySubscript as -> {
-                // source[N] — navigate into source; numeric index doesn't broaden the path
-                String next = subscriptStepPrefix(as, prefix, parentPrefix, out);
-                if (tail.isEmpty()) out.add(next);
-                else walkPathSteps(tail, next, parentPrefix, out);
-            }
-
-            case AstNode.Parenthesized p -> {
-                // (expr) inside a PathExpr = map over elements → prefix + [*]
-                String elementCtx = prefix + "[*]";
-                walk(p.inner(), elementCtx, parentPrefix, out);
-                if (!tail.isEmpty()) walkPathSteps(tail, elementCtx, parentPrefix, out);
-            }
-
-            case AstNode.Block blk -> {
-                String elementCtx = prefix + "[*]";
-                blk.expressions().forEach(e -> walk(e, elementCtx, parentPrefix, out));
-                if (!tail.isEmpty()) walkPathSteps(tail, elementCtx, parentPrefix, out);
-            }
-
-            // Variable-binding steps do not advance the path
-            case AstNode.ContextBinding ignored -> {
-                if (!tail.isEmpty()) walkPathSteps(tail, prefix, parentPrefix, out);
-            }
-
-            case AstNode.PositionBinding ignored -> {
-                if (!tail.isEmpty()) walkPathSteps(tail, prefix, parentPrefix, out);
-            }
-
-            default -> {
-                walk(head, prefix, parentPrefix, out);
-                if (!tail.isEmpty()) walkPathSteps(tail, prefix, parentPrefix, out);
-            }
-        }
+        String matched = resolve(pattern, ctx, parentPrefix, out);
+        add(matched, out);
+        walk(update, element(matched), parentPrefix, out);
+        walk(delete, element(matched), parentPrefix, out);
     }
 
-    /**
-     * Resolves a {@link AstNode.PredicateExpr} used as a PathExpr step.
-     * Returns the new prefix after navigating through the predicate.
-     * Side-effects: may add paths to {@code out} (e.g. for predicate field refs).
-     */
-    private static String predicateStepPrefix(AstNode.PredicateExpr pe, String prefix,
-                                              String parentPrefix, Set<String> out) {
-        String sourcePath;
-        if (pe.source() instanceof AstNode.FieldRef fr) {
-            sourcePath = join(prefix, fr.name());
-        } else {
-            // Complex source — walk it normally; fall back to current prefix
-            walk(pe.source(), prefix, parentPrefix, out);
-            sourcePath = prefix;
-        }
+    // ── Path steps ────────────────────────────────────────────────────────────
 
-        switch (pe.predicate()) {
-            case AstNode.WildcardStep ignored -> {
-                // items[*] — explicit wildcard
-                return sourcePath + "[*]";
+    /**
+     * Follows the steps of a {@link AstNode.PathExpr}, each evaluated against the result of the one
+     * before it. A computed step after the first maps over the elements of that result, so its
+     * context gains {@code [*]}: {@code order.items.(qty * price)} reads
+     * {@code $.order.items[*].qty}.
+     *
+     * <p>{@code $parent} at the head resolves to {@code parentPrefix}, so {@code $parent.price} in a
+     * derivation at {@code $.items[*].lineTotal} is {@code $.items[*].price}. {@code $parent} on its
+     * own records nothing.
+     */
+    private static String resolvePath(List<AstNode> steps, String ctx, String parentPrefix, Set<String> out) {
+        String current = ctx;
+        for (int i = 0; i < steps.size(); i++) {
+            AstNode step = steps.get(i);
+            if (i == 0 && steps.size() > 1 && step instanceof AstNode.VariableRef vr
+                    && "parent".equals(vr.name())) {
+                current = parentPrefix.isEmpty() ? COMPUTED : parentPrefix;
+                continue;
             }
-            case AstNode.NumberLiteral ignored -> {
-                // items[0] — specific index; treat source itself as the dependency
-                out.add(sourcePath);
-                return sourcePath;
-            }
-            default -> {
-                // items[type = "x"] — a predicate is evaluated with each element as its
-                // context, so its field refs are element fields: "$.items[*].type", not a
-                // root-level "$.type" that no derivation or write ever produces.
-                walk(pe.predicate(), sourcePath + "[*]", parentPrefix, out);
-                return sourcePath + "[*]";
-            }
+            String next = resolve(step, i > 0 && mapsOverElements(step) ? element(current) : current,
+                    parentPrefix, out);
+            current = next;
         }
+        return current;
     }
 
-    /**
-     * Resolves an {@link AstNode.ArraySubscript} used as a PathExpr step.
-     */
-    private static String subscriptStepPrefix(AstNode.ArraySubscript as, String prefix,
-                                              String parentPrefix, Set<String> out) {
-        if (as.source() instanceof AstNode.FieldRef fr) {
-            String sourcePath = join(prefix, fr.name());
-            out.add(sourcePath);
-            return sourcePath;
-        }
-        walk(as.source(), prefix, parentPrefix, out);
-        return prefix;
+    /** Steps written as an expression of their own, as opposed to plain navigation. */
+    private static boolean mapsOverElements(AstNode step) {
+        return switch (step) {
+            case AstNode.FieldRef ignored -> false;
+            case AstNode.WildcardStep ignored -> false;
+            case AstNode.DescendantStep ignored -> false;
+            case AstNode.ParentStep ignored -> false;
+            case AstNode.PredicateExpr ignored -> false;
+            case AstNode.ArraySubscript ignored -> false;
+            case AstNode.ForceArray ignored -> false;
+            case AstNode.SortExpr ignored -> false;
+            case AstNode.GroupByExpr ignored -> false;
+            case AstNode.ContextBinding ignored -> false;
+            case AstNode.PositionBinding ignored -> false;
+            default -> true;
+        };
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /** Appends {@code name} to {@code prefix} with a {@code .} separator, adding {@code $.} root for top-level paths. */
-    private static String join(String prefix, String name) {
-        return prefix.isEmpty() ? "$." + name : prefix + "." + name;
+    private static void add(String path, Set<String> out) {
+        if (!path.isEmpty() && !COMPUTED.equals(path)) out.add(path);
+    }
+
+    /** The path of one element (or field) of the value at {@code path}. */
+    private static String element(String path) {
+        return path.isEmpty() || COMPUTED.equals(path) || path.endsWith("[*]") ? path : path + "[*]";
+    }
+
+    /** What {@code %} refers to: the object that holds the value at {@code path}. */
+    private static String parentOf(String path) {
+        if (path.isEmpty() || COMPUTED.equals(path)) return COMPUTED;
+        String p = path;
+        while (p.endsWith("[*]")) p = p.substring(0, p.length() - 3);
+        int dot = p.lastIndexOf('.');
+        return dot <= 1 ? "" : p.substring(0, dot);
+    }
+
+    /** Appends {@code name} to {@code ctx} with a {@code .} separator, adding {@code $.} root for top-level paths. */
+    private static String join(String ctx, String name) {
+        if (COMPUTED.equals(ctx)) return COMPUTED;
+        return ctx.isEmpty() ? "$." + name : ctx + "." + name;
     }
 }
