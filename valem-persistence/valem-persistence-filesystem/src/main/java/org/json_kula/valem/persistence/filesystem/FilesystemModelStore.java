@@ -170,13 +170,14 @@ public final class FilesystemModelStore implements ModelStore {
     @Override
     public Optional<Snapshot> loadSnapshot(String modelId) throws IOException {
         Path snapshotFile = modelDir(modelId).resolve(SNAPSHOT_FILE);
-        if (!Files.exists(snapshotFile)) return Optional.empty();
-
-        Snapshot baseline = snapshotFromFile(snapshotFile);
         Path mutFile = modelDir(modelId).resolve(MUTATIONS_FILE);
-        if (!Files.exists(mutFile) || Files.size(mutFile) == 0) {
-            return Optional.of(baseline);
-        }
+        boolean hasLog = Files.exists(mutFile) && Files.size(mutFile) > 0;
+        if (!Files.exists(snapshotFile) && !hasLog) return Optional.empty();
+
+        // a model that was only ever mutated has a log and no baseline: the log is its whole state
+        Snapshot baseline = Files.exists(snapshotFile)
+                ? snapshotFromFile(snapshotFile) : MutationLogReplay.emptyBaseline(modelId);
+        if (!hasLog) return Optional.of(baseline);
 
         List<String> lines = Files.readAllLines(mutFile, StandardCharsets.UTF_8);
         return Optional.of(replayLines(baseline, lines));
@@ -225,8 +226,8 @@ public final class FilesystemModelStore implements ModelStore {
     private long compact(String modelId, Path dir, Path mutFile) {
         try {
             Path snapshotFile = dir.resolve(SNAPSHOT_FILE);
-            if (!Files.exists(snapshotFile)) return -1;
-            Snapshot baseline = snapshotFromFile(snapshotFile);
+            Snapshot baseline = Files.exists(snapshotFile)
+                    ? snapshotFromFile(snapshotFile) : MutationLogReplay.emptyBaseline(modelId);
 
             List<String> boundaryLines = Files.readAllLines(mutFile, StandardCharsets.UTF_8);
             int boundary = boundaryLines.size();

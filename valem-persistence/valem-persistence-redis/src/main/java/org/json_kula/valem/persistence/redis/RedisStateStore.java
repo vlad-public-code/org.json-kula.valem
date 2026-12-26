@@ -84,9 +84,11 @@ public final class RedisStateStore implements StateStore {
      */
     private Optional<Snapshot> loadSnapshot(String modelId, long count) throws IOException {
         String baseJson = commands.get(KEY_PREFIX_STATE + modelId);
-        if (baseJson == null) return Optional.empty();
+        // a model that was only ever mutated has a log and no baseline: the log is its whole state
+        if (baseJson == null && commands.llen(KEY_PREFIX_MUTATIONS + modelId) == 0) return Optional.empty();
 
-        Snapshot baseline = snapshotFromJson(modelId, baseJson);
+        Snapshot baseline = baseJson == null
+                ? MutationLogReplay.emptyBaseline(modelId) : snapshotFromJson(modelId, baseJson);
         List<String> records = (count < 0)
                 ? commands.lrange(KEY_PREFIX_MUTATIONS + modelId, 0, -1)
                 : commands.lrange(KEY_PREFIX_MUTATIONS + modelId, 0, count - 1);

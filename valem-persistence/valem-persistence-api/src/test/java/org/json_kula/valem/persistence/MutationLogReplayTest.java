@@ -3,7 +3,11 @@ package org.json_kula.valem.persistence;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import com.fasterxml.jackson.databind.node.ObjectNode;
+import com.fasterxml.jackson.databind.node.NullNode;
 import org.junit.jupiter.api.Test;
+
+import java.util.LinkedHashMap;
+import java.util.Map;
 
 import static org.assertj.core.api.Assertions.assertThat;
 
@@ -13,6 +17,30 @@ class MutationLogReplayTest {
 
     private static ArrayNode patch(String json) throws Exception {
         return (ArrayNode) MAPPER.readTree(json);
+    }
+
+    @Test
+    void a_mutation_map_survives_the_round_trip_through_the_log() throws Exception {
+        ObjectNode doc = (ObjectNode) MAPPER.readTree("{\"items\":[{\"q\":1},{\"q\":2}],\"tags\":[\"a\",\"b\"],\"m\":[[1],[2,3]]}");
+        Map<String, com.fasterxml.jackson.databind.JsonNode> writes = new LinkedHashMap<>();
+        writes.put("$.items[1].q", MAPPER.readTree("7"));
+        writes.put("$.tags[0]", NullNode.instance);
+        writes.put("$.m[1][0]", MAPPER.readTree("9"));
+        writes.put("$.map.a/b~c", MAPPER.readTree("1"));
+        MutationLogReplay.apply(doc, MAPPER.readTree(MutationLogReplay.toPatch(writes).toString()));
+        assertThat(doc).isEqualTo(MAPPER.readTree(
+                "{\"items\":[{\"q\":1},{\"q\":7}],\"tags\":[null,\"b\"],\"m\":[[1],[9,3]],\"map\":{\"a/b~c\":1}}"));
+    }
+
+    /** Logs written before the array addresses were fixed: the edits are in them, only under the wrong pointer. */
+    @Test
+    void edits_inside_arrays_in_a_log_of_an_older_version_are_recovered() throws Exception {
+        ObjectNode doc = (ObjectNode) MAPPER.readTree("{\"items\":[{\"q\":1},{\"q\":2}],\"m\":[[1],[2,3]],\"tags\":[\"a\",\"b\"]}");
+        MutationLogReplay.apply(doc, patch("[{\"op\":\"add\",\"path\":\"/items[1]/q\",\"value\":7},"
+                + "{\"op\":\"add\",\"path\":\"/m[1][0]\",\"value\":9},"
+                + "{\"op\":\"remove\",\"path\":\"/tags[0]\"}]"));
+        assertThat(doc).isEqualTo(MAPPER.readTree(
+                "{\"items\":[{\"q\":1},{\"q\":7}],\"m\":[[1],[9,3]],\"tags\":[null,\"b\"]}"));
     }
 
     @Test

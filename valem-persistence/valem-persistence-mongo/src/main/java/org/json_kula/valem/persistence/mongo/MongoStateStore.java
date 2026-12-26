@@ -94,9 +94,12 @@ public final class MongoStateStore implements StateStore {
      */
     private Optional<Snapshot> loadSnapshot(String modelId, ObjectId maxId) throws IOException {
         Document stateDoc = states.find(Filters.eq("_id", modelId)).first();
-        if (stateDoc == null) return Optional.empty();
+        // a model that was only ever mutated has a log and no baseline: the log is its whole state
+        if (stateDoc == null && mutations.find(Filters.eq("modelId", modelId)).first() == null) return Optional.empty();
 
-        Snapshot baseline = snapshotFromJson(modelId, stateDoc.getString("snapshotJson"));
+        Snapshot baseline = stateDoc == null
+                ? MutationLogReplay.emptyBaseline(modelId)
+                : snapshotFromJson(modelId, stateDoc.getString("snapshotJson"));
 
         ObjectNode baseDoc = baseline.baseDoc().deepCopy();
         Bson filter = (maxId == null)
