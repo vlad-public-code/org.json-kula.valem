@@ -152,6 +152,18 @@ class RedisStoreIT {
         assertThat(store.loadSnapshot("m").get().baseDoc().path("x").asInt()).isEqualTo(7);
     }
 
+    /** A model created without a baseline snapshot has its whole state in the log, before and after compaction. */
+    @Test
+    void a_log_without_a_baseline_is_loaded_and_compacted() throws Exception {
+        RedisModelStore low = new RedisModelStore(specStore, new RedisStateStore(conn, MAPPER, 2));
+
+        for (int i = 1; i <= 5; i++) {
+            low.applyMutationPatch("nobase", (com.fasterxml.jackson.databind.node.ArrayNode) MAPPER.readTree(
+                    "[{\"op\":\"add\",\"path\":\"/f" + i + "\",\"value\":" + i + "}]"), Instant.now());
+            assertThat(low.loadSnapshot("nobase").orElseThrow().baseDoc()).as("after write %s", i).hasSize(i);
+        }
+    }
+
     @Test
     void compaction_fires_when_threshold_exceeded() throws Exception {
         RedisStateStore lowThreshold = new RedisStateStore(conn, MAPPER, 2);

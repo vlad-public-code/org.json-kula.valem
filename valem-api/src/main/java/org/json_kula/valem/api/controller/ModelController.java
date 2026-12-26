@@ -10,6 +10,7 @@ import org.json_kula.valem.api.dto.CreateModelResponse;
 import org.json_kula.valem.api.dto.MutationResponse;
 import org.json_kula.valem.api.websocket.ChangeEvent;
 import org.json_kula.valem.persistence.ModelStore;
+import org.json_kula.valem.persistence.MutationLogReplay;
 import org.json_kula.valem.persistence.audit.AuditQuery;
 import org.json_kula.valem.persistence.audit.AuditRecord;
 import org.json_kula.valem.persistence.audit.AuditStore;
@@ -493,7 +494,7 @@ public class ModelController {
     private void persistMutation(String modelId, Map<String, JsonNode> mutations, Instant mutatedAt) {
         if (mutations == null || mutations.isEmpty()) return;
         try {
-            modelStore.applyMutationPatch(modelId, toRfc6902Patch(mutations), mutatedAt);
+            modelStore.applyMutationPatch(modelId, MutationLogReplay.toPatch(mutations), mutatedAt);
         } catch (IOException e) {
             log.warn("Failed to persist mutation for model '{}': {}", modelId, e.getMessage());
         }
@@ -524,35 +525,6 @@ public class ModelController {
         } catch (IOException e) {
             log.warn("Failed to append audit record for model '{}': {}", modelId, e.getMessage());
         }
-    }
-
-    /**
-     * Converts a Valem mutations map (dot-notation keys → values) into an RFC 6902
-     * JSON Patch array of "add" operations.
-     * RFC 6902 "add" on an existing member replaces it, so "add" covers both create and update.
-     * Null values are converted to "remove" operations.
-     */
-    private ArrayNode toRfc6902Patch(Map<String, JsonNode> mutations) {
-        ArrayNode patch = mapper.createArrayNode();
-        for (Map.Entry<String, JsonNode> entry : mutations.entrySet()) {
-            ObjectNode op = mapper.createObjectNode();
-            String pointer = dotToPointer(entry.getKey());
-            if (entry.getValue() == null || entry.getValue().isNull()) {
-                op.put("op",   "remove");
-                op.put("path", pointer);
-            } else {
-                op.put("op",   "add");
-                op.put("path", pointer);
-                op.set("value", entry.getValue());
-            }
-            patch.add(op);
-        }
-        return patch;
-    }
-
-    private static String dotToPointer(String dotPath) {
-        String p = dotPath.startsWith("$.") ? dotPath.substring(2) : dotPath;
-        return "/" + p.replace("~", "~0").replace("/", "~1").replace(".", "/");
     }
 
     // ── Helpers ───────────────────────────────────────────────────────────────

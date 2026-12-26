@@ -86,16 +86,15 @@ public final class PostgresStateStore implements StateStore {
      * compaction merge exactly the patches it is about to delete, never a concurrently-appended one.
      */
     private Optional<Snapshot> loadSnapshot(String modelId, Long maxId) throws IOException {
-        String baseJson;
+        String baseJson = null;
         try {
             baseJson = jdbc.queryForObject(
                     "SELECT snapshot::text FROM ss_states WHERE model_id = ?",
                     String.class, modelId);
         } catch (EmptyResultDataAccessException e) {
-            return Optional.empty();
+            // no baseline: a model that was only ever mutated has its whole state in the log
         }
 
-        Snapshot baseline = snapshotFromJson(modelId, baseJson);
         List<String> patches = (maxId == null)
                 ? jdbc.queryForList(
                         "SELECT patch::text FROM ss_mutations WHERE model_id = ? ORDER BY id",
@@ -103,6 +102,9 @@ public final class PostgresStateStore implements StateStore {
                 : jdbc.queryForList(
                         "SELECT patch::text FROM ss_mutations WHERE model_id = ? AND id <= ? ORDER BY id",
                         String.class, modelId, maxId);
+        if (baseJson == null && patches.isEmpty()) return Optional.empty();
+        Snapshot baseline = baseJson == null
+                ? MutationLogReplay.emptyBaseline(modelId) : snapshotFromJson(modelId, baseJson);
         if (patches.isEmpty()) return Optional.of(baseline);
 
         ObjectNode baseDoc = baseline.baseDoc().deepCopy();
@@ -145,10 +147,13 @@ public final class PostgresStateStore implements StateStore {
             Optional<Snapshot> merged = loadSnapshot(modelId, maxId);
             if (merged.isEmpty()) return;
             String json = snapshotToJson(merged.get());
+            // an upsert: without a baseline row an UPDATE would change nothing and the delete below would lose the log
             jdbc.update("""
-                    UPDATE ss_states SET snapshot = ?::jsonb, snapshot_ts = now()
-                    WHERE model_id = ?
-                    """, json, modelId);
+                    INSERT INTO ss_states(model_id, snapshot, snapshot_ts)
+                    VALUES(?, ?::jsonb, now())
+                    ON CONFLICT (model_id) DO UPDATE
+                    SET snapshot = excluded.snapshot, snapshot_ts = now()
+                    """, modelId, json);
             jdbc.update("DELETE FROM ss_mutations WHERE model_id = ? AND id <= ?", modelId, maxId);
             log.debug("Compacted mutation log for model '{}' up to offset {}", modelId, maxId);
         } catch (IOException e) {

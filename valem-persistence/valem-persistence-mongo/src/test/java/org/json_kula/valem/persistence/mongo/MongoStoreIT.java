@@ -231,6 +231,18 @@ class MongoStoreIT {
         assertThat(store.loadSnapshot("m").get().baseDoc().path("x").asInt()).isEqualTo(7);
     }
 
+    /** A model created without a baseline snapshot has its whole state in the log, before and after compaction. */
+    @Test
+    void a_log_without_a_baseline_is_loaded_and_compacted() throws Exception {
+        MongoModelStore low = new MongoModelStore(specStore, new MongoStateStore(db, MAPPER, 2));
+
+        for (int i = 1; i <= 5; i++) {
+            low.applyMutationPatch("nobase", (com.fasterxml.jackson.databind.node.ArrayNode) MAPPER.readTree(
+                    "[{\"op\":\"add\",\"path\":\"/f" + i + "\",\"value\":" + i + "}]"), Instant.now());
+            assertThat(low.loadSnapshot("nobase").orElseThrow().baseDoc()).as("after write %s", i).hasSize(i);
+        }
+    }
+
     @Test
     void compaction_fires_when_threshold_exceeded() throws Exception {
         MongoStateStore lowThresholdState = new MongoStateStore(db, MAPPER, 2);

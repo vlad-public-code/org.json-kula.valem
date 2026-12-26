@@ -161,6 +161,18 @@ class FilesystemModelStoreTest {
         assertThat(s.loadSnapshot("m").get().baseDoc().path("x").asInt()).isEqualTo(7);
     }
 
+    /** A model created without a baseline snapshot has its whole state in the log, before and after compaction. */
+    @Test
+    void a_log_without_a_baseline_is_loaded_and_compacted() throws Exception {
+        FilesystemModelStore low = store(2);
+
+        for (int i = 1; i <= 5; i++) {
+            low.applyMutationPatch("nobase", (com.fasterxml.jackson.databind.node.ArrayNode) MAPPER.readTree(
+                    "[{\"op\":\"add\",\"path\":\"/f" + i + "\",\"value\":" + i + "}]"), Instant.now());
+            assertThat(low.loadSnapshot("nobase").orElseThrow().baseDoc()).as("after write %s", i).hasSize(i);
+        }
+    }
+
     @Test
     void compaction_fires_when_threshold_exceeded_and_log_is_truncated() throws Exception {
         // Use threshold=2 so a 3rd patch triggers compaction
