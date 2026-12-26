@@ -1,5 +1,7 @@
 package org.json_kula.valem.core.graph;
 
+import org.json_kula.valem.core.state.PathConverter;
+
 import java.util.ArrayList;
 import java.util.Collection;
 import java.util.Collections;
@@ -62,6 +64,10 @@ public final class DependencyGraph {
     // would leave them permanently absent; initialize() seeds them once instead.
     private final List<String> sourceComputedNodes;
 
+    // Path segments of every node something reads, precomputed so that matching a write against them
+    // (PathConverter.overlaps) costs no parsing.
+    private final Map<String, List<String>> readSegments;
+
     private DependencyGraph(
             Map<String, NodeInfo> nodes,
             Map<String, Set<String>> dependents,
@@ -80,6 +86,12 @@ public final class DependencyGraph {
         }
         this.wildcardNodes = Collections.unmodifiableList(wildcards);
 
+        Map<String, List<String>> read = new LinkedHashMap<>();
+        for (String key : nodes.keySet()) {
+            if (!dependents.getOrDefault(key, Set.of()).isEmpty()) read.put(key, PathConverter.toSegments(key));
+        }
+        this.readSegments = Collections.unmodifiableMap(read);
+
         List<String> sources = new ArrayList<>();
         for (NodeInfo info : nodes.values()) {
             if (info.kind() == NodeKind.BASE) continue;
@@ -90,6 +102,9 @@ public final class DependencyGraph {
 
     /** Node keys that contain a wildcard segment {@code [*]} (precomputed for dirty propagation). */
     public List<String> wildcardNodes() { return wildcardNodes; }
+
+    /** Every node key that something depends on, with its path split into segments. */
+    public Map<String, List<String>> readSegments() { return readSegments; }
 
     /**
      * Derived and meta node keys with an empty dependency set — expressions built purely from
@@ -181,6 +196,31 @@ public final class DependencyGraph {
             dependents .get(dependency).add(dependent);
             dependencies.get(dependent).add(dependency);
             return this;
+        }
+
+        /** The keys registered so far as plain fields: neither derived nor synthetic. */
+        public List<String> baseKeys() {
+            return nodes.values().stream().filter(n -> n.kind() == NodeKind.BASE).map(NodeInfo::key).toList();
+        }
+
+        /**
+         * Adds an edge unless it would close a cycle. For an ordering that is wanted but only
+         * inferred from the shape of two paths, where rejecting the model would be wrong.
+         *
+         * @return whether the edge is in the graph
+         */
+        public boolean addEdgeUnlessCyclic(String dependency, String dependent) {
+            Set<String> seen = new HashSet<>(Set.of(dependent));
+            Queue<String> queue = new LinkedList<>(seen);
+            while (!queue.isEmpty()) {
+                String key = queue.poll();
+                if (key.equals(dependency)) return false;
+                for (String next : dependents.getOrDefault(key, Set.of())) {
+                    if (seen.add(next)) queue.add(next);
+                }
+            }
+            addEdge(dependency, dependent);
+            return true;
         }
 
         /**

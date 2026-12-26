@@ -100,6 +100,43 @@ public final class PathConverter {
     }
 
     /**
+     * Whether two paths can name overlapping parts of a document: the same value, or one inside the
+     * other. Both arguments come from {@link #toSegments}.
+     *
+     * <p>JSONata steps through arrays without saying so: {@code items.qty} reads the {@code qty} of
+     * every element, and {@code items[on].qty} works on a single object too. The path extracted from
+     * an expression therefore may have no {@code [*]} where the document has an array, and may have
+     * one where it has none. So an array index matches either a {@code [*]} or nothing, and a
+     * {@code [*]} matches any one segment or nothing.
+     *
+     * <p>The answer errs towards {@code true}. For dependency tracking a needless re-evaluation is
+     * harmless and a missed one is a stale value.
+     */
+    public static boolean overlaps(List<String> a, List<String> b) {
+        return overlaps(a, 0, b, 0);
+    }
+
+    private static boolean overlaps(List<String> a, int i, List<String> b, int j) {
+        while (i < a.size() && j < b.size()) {
+            String x = a.get(i);
+            String y = b.get(j);
+            boolean xWild = "[*]".equals(x);
+            boolean yWild = "[*]".equals(y);
+            if (xWild || yWild) {
+                return overlaps(a, i + 1, b, j + 1)
+                        || (xWild && overlaps(a, i + 1, b, j))
+                        || (yWild && overlaps(a, i, b, j + 1));
+            }
+            if (x.equals(y)) { i++; j++; continue; }
+            boolean xIndex = isNumeric(x);
+            boolean yIndex = isNumeric(y);
+            if (xIndex == yIndex) return false;     // two different names, or two different elements
+            if (xIndex) i++; else j++;
+        }
+        return true;
+    }
+
+    /**
      * Splits an RFC 6901 JSON Pointer into its unescaped segments.
      *
      * <p>Examples:

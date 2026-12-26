@@ -65,6 +65,16 @@ public final class DirtyPropagator {
                 }
             }
 
+            // Overlap match: anything that reads a value containing, contained in, or mapped over the
+            // written one. An expression's path need not have the document's shape: $sum(items.qty)
+            // reads "$.items.qty" while the write is "$.items[1].qty". See PathConverter.overlaps.
+            java.util.List<String> written = PathConverter.toSegments(path);
+            for (Map.Entry<String, java.util.List<String>> node : graph.readSegments().entrySet()) {
+                if (PathConverter.overlaps(node.getValue(), written)) {
+                    dirty.addAll(transitive(graph, node.getKey(), transitiveMemo));
+                }
+            }
+
             // Prefix match: e.g. mutating "$.items" (whole array) should dirty "$.items[*].price"
             // and every node that transitively depends on it. This must consider all nodes.
             for (String node : graph.nodes()) {

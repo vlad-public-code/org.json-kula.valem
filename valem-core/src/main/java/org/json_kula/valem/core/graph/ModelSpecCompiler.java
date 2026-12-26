@@ -4,6 +4,7 @@ import org.json_kula.valem.core.model.ConstraintSpec;
 import org.json_kula.valem.core.model.DerivationSpec;
 import org.json_kula.valem.core.model.MetaDerivationSpec;
 import org.json_kula.valem.core.model.ModelSpec;
+import org.json_kula.valem.core.state.PathConverter;
 
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -130,6 +131,23 @@ public final class ModelSpecCompiler {
                     graphBuilder.addEdge(derived, key);
                 }
             }
+        }
+
+        // ── Other reads that overlap a derived value ──────────────────────────────────────
+        // $string(items) reads "$.items", which contains the derived "$.items[*].lineTotal", and
+        // summary.total reads into a derived "$.summary" object. Both must run after the
+        // derivation and again whenever it changes. The overlap is inferred from path shapes and can
+        // be wider than what the expression uses ($count(items) inside a per-element derivation), so
+        // an edge that would close a cycle is left out rather than reported.
+        Map<String, List<String>> readSegments = new LinkedHashMap<>();
+        for (String key : graphBuilder.baseKeys()) readSegments.put(key, PathConverter.toSegments(key));
+        for (String derived : derivationByPath.keySet()) {
+            List<String> derivedSegments = PathConverter.toSegments(derived);
+            readSegments.forEach((key, segments) -> {
+                if (!derivationByPath.containsKey(key) && PathConverter.overlaps(segments, derivedSegments)) {
+                    graphBuilder.addEdgeUnlessCyclic(derived, key);
+                }
+            });
         }
 
         DependencyGraph graph = graphBuilder.build();
