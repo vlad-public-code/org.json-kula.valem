@@ -180,7 +180,7 @@ public final class StoredModelCards {
         ModelSpec spec = service.getSpec(id);
         if (!mutations.isEmpty()) {
             try {
-                service.mutate(id, mutations);
+                service.mutate(id, mutations, null, org.json_kula.valem.service.WriteSources.CARD);
             } catch (ConstraintEvaluator.ConstraintViolationException e) {
                 return rejected(id, "constraint", StatelessRunner.issues(spec, e.violations()));
             } catch (SchemaViolationException e) {

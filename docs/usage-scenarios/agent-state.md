@@ -43,7 +43,7 @@ The agent stops being responsible for consistency and starts being responsible f
 | Create and drive a model from the session | The [MCP server]({% link deployment/mcp-server.md %}) — 24 tools over stdio or Streamable HTTP |
 | Author a spec the agent can trust | `validate_spec`, `eval_expression`, `test_spec`, `dry_run` — **the agent generates, Valem verifies** |
 | Change the model without losing state | `evolve_spec` — a versioned diff, with `expectedVersion` conflict detection |
-| Answer "why is this value 4200?" | `explain` (live traces) and `get_audit` (durable, tamper-evident) |
+| Answer "why is this value 4200?" | `explain` (live traces) and `get_audit` (durable, hash-chained) |
 | Know what a field will accept | `get_effective_schema` — the schema overlaid with live meta-derived min/max/required |
 | Keep context small | `get_state` with `paths`/`depth` projection, opt-in mutation traces, a result-size guard |
 | React to outside changes | Subscribe to `valem://state/{id}` and get `resources/updated` pushes |

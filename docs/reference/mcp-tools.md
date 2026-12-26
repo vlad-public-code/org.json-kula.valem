@@ -27,22 +27,22 @@ exactly as the REST API and console are.
 | Tool | Maps to | Required args | Optional |
 |---|---|---|---|
 | `list_models` | `GET /models` | — | — |
-| `create_model` | `POST /models` | `spec` (a full ModelSpec) | — |
+| `create_model` | `POST /models` | `spec` (a full ModelSpec) | `actor` |
 | `get_model_info` | `GET /models/{id}` | `id` | — |
 | `get_spec` | `GET /models/{id}/spec` | `id` | — |
 | `get_state` | `GET /models/{id}/state` | `id` | `at` (ISO-8601), `paths` (project subtrees), `depth` (cap nesting) |
 | `get_field` | `GET /models/{id}/state/{path}` | `id`, `path` | — |
 | `get_effective_schema` | `GET /models/{id}/schema/{path}` | `id`, `path` | — |
-| `mutate` | `POST /models/{id}/mutations` | `id`, `mutations` (`{"$.path": value}`) | `includeTraces` |
-| `patch_model` | `POST /models/{id}/mutations/patch` | `id`, `patch` (RFC 6902 JSON Patch) | `includeTraces` |
+| `mutate` | `POST /models/{id}/mutations` | `id`, `mutations` (`{"$.path": value}`) | `includeTraces`, `actor` (opaque, unauthenticated; see [actor and authorization](../extending/actor-and-authorization.md)) |
+| `patch_model` | `POST /models/{id}/mutations/patch` | `id`, `patch` (RFC 6902 JSON Patch) | `includeTraces`, `actor` |
 | `explain` | `GET /models/{id}/explain/{path}` | `id`, `path` | `limit` |
 | `get_history` | `GET /models/{id}/history` | `id` | — |
 | `get_audit` | `GET /models/{id}/audit` | `id` | `pathPrefix`, `from`, `to`, `limit` |
 | `verify_audit` | `GET /models/{id}/audit/verify` | `id` | — |
 | `snapshot` | `POST /models/{id}/snapshot` | `id` | — |
-| `restore` | `POST /models/{id}/restore` | `id`, `snapshot` | — |
-| `evolve_spec` | `POST /models/{id}/spec/evolve` | `id`, `evolution` (a SpecEvolution) | — |
-| `delete_model` | `DELETE /models/{id}` | `id` | — |
+| `restore` | `POST /models/{id}/restore` | `id`, `snapshot` | `actor` |
+| `evolve_spec` | `POST /models/{id}/spec/evolve` | `id`, `evolution` (a SpecEvolution) | `actor` |
+| `delete_model` | `DELETE /models/{id}` (removes the model and its persisted spec/state; unlike the REST route it keeps the audit trail) | `id` | `actor` |
 | `get_view` | `GET /models/{id}/view[/{viewId}]` | `id` | `viewId` |
 | `get_library` | `GET /models/{id}/library` | `id` | — |
 | `upload_blob` | `POST /models/blobs` | `data` (base64) | `mediaType` |
@@ -66,7 +66,7 @@ safety step around a risky `evolve_spec`.
 `get_audit`/`verify_audit` expose the **durable, append-only audit trail** — one record per committed
 reactive cycle (mutations, `derivedUpdated`, traces, flagged constraints, dispatched effects, `source`,
 `sequence`), the queryable superset of the bounded `get_history`/`explain` ring buffer. `get_audit`
-filters by `pathPrefix` + ISO-8601 `from`/`to` window + `limit`; `verify_audit` walks the tamper-evident
+filters by `pathPrefix` + ISO-8601 `from`/`to` window + `limit`; `verify_audit` walks the hash-chained
 hash chain and reports the first altered/reordered/deleted record. In remote/paired mode these read the
 server's durable `AuditStore`; the embedded server keeps an in-memory trail for the session (no hash
 chain, so `verify_audit` reports valid).
@@ -200,6 +200,8 @@ so a client can validate the `structuredContent` and the model knows the result 
 (`ModelInfo`), `validate_spec`, `test_spec`, `eval_expression`. Tools that return an array or scalar
 (`list_models`, `get_history`, `explain`, a scalar `get_field`) carry no `outputSchema`, since they
 emit no `structuredContent`.
+
+Plugins can add their own tools with the `McpToolProvider` SPI (see [Add MCP tools]({% link extending/mcp-tool-providers.md %})).
 
 ## Result shape
 

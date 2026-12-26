@@ -71,7 +71,7 @@ The name says it: ***valem*** is the Estonian word for **"formula"**. It's prono
   executed post-commit behind an egress guard, and fold back into state as ordinary mutations —
   replay never re-runs I/O.
 - **Explainable.** Every derivation and constraint evaluation is traceable, with an optional
-  durable, tamper-evident audit trail.
+  durable, hash-chained audit trail.
 - **Embeddable.** A pure-Java core with no framework lock-in, wrapped by an à-la-carte Spring layer.
 
 ## How you reach it

@@ -162,7 +162,15 @@ public class TemplateMaterializer {
                 null,   // template resolved away
                 null,   // lineage set at the end
                 null, null,
-                mergeLibraries(base.library(), overlay.library()));
+                mergeLibraries(base.library(), overlay.library()),
+                mergeExtensions(base.extensions(), overlay.extensions()));
+    }
+
+    /** Extension sections merge by name; the overlay wins per key. */
+    private static Map<String, JsonNode> mergeExtensions(Map<String, JsonNode> base, Map<String, JsonNode> overlay) {
+        Map<String, JsonNode> out = new LinkedHashMap<>(base);
+        out.putAll(overlay);
+        return out;
     }
 
     /**
@@ -212,7 +220,8 @@ public class TemplateMaterializer {
                 null,        // template inlined away — the model is now self-contained
                 lineage,
                 null, null,
-                merged.library());
+                merged.library(),
+                merged.extensions());
     }
 
     private static boolean isEmptyObject(JsonNode n) {

@@ -42,7 +42,7 @@ mutations that would break an invariant. The differences that matter in practice
 - **Direction.** Rules engines are forward-chaining over a working memory; Valem is a dependency
   graph recomputed in topological order — closer to a spreadsheet than to an inference system.
 - **Explainability.** Every value carries traces of the derivation and constraint evaluations behind
-  it, and the audit trail is tamper-evident. You can answer "why was this number 4,200 in March?"
+  it, and the audit trail is hash-chained. You can answer "why was this number 4,200 in March?"
 - **Determinism.** No I/O in the core; effects are declared as data and executed after the commit,
   so replaying history reproduces state without re-firing anything.
 

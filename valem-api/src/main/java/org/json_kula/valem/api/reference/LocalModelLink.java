@@ -3,6 +3,7 @@ package org.json_kula.valem.api.reference;
 import com.fasterxml.jackson.databind.JsonNode;
 import org.json_kula.valem.core.model.ModelCoordinate;
 import org.json_kula.valem.service.ModelService;
+import org.json_kula.valem.service.WriteSources;
 
 import java.util.List;
 import java.util.Map;
@@ -32,7 +33,12 @@ final class LocalModelLink implements ModelLink {
 
     @Override
     public MutationReply mutate(Map<String, JsonNode> pathValues) {
-        ModelService.MutationOutcome outcome = service.mutate(targetId, pathValues);
+        return mutate(pathValues, null);
+    }
+
+    @Override
+    public MutationReply mutate(Map<String, JsonNode> pathValues, String origin) {
+        ModelService.MutationOutcome outcome = service.mutate(targetId, pathValues, null, WriteSources.LINK, origin);
         // Default projection: the target's post-commit merged document, so the source can bind
         // $response.<anything> the target computed. (A narrower projection is a later refinement.)
         JsonNode merged = service.getState(targetId, null);

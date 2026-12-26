@@ -62,4 +62,16 @@ class InMemoryCliAuditTest {
         // the touched prefix → at least one
         assertThat(ops.getAudit("audited", "$.total", null, null, 0)).isNotEmpty();
     }
+
+    @Test
+    void the_actor_is_kept_in_the_embedded_audit_record() throws Exception {
+        ModelOperations ops = embedded();
+        ops.createModel(MAPPER.treeToValue(MAPPER.readTree(SPEC), ModelSpec.class));
+        ops.mutate("audited", Map.of("$.price", MAPPER.getNodeFactory().numberNode(2)), "alice");
+        ops.mutate("audited", Map.of("$.price", MAPPER.getNodeFactory().numberNode(3)));
+
+        JsonNode audit = ops.getAudit("audited", null, null, null, 0);
+        assertThat(audit.get(0).has("actor")).isFalse();                       // newest first, no actor
+        assertThat(audit.get(1).path("actor").asText()).isEqualTo("alice");    // the default method would have thrown
+    }
 }

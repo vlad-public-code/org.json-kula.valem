@@ -38,6 +38,11 @@ public class ModelRegistry {
         return runtimes.remove(id) != null;
     }
 
+    /** Removes the entry only if it is still this exact runtime (never a same-id replacement). */
+    public boolean remove(String id, ModelRuntime runtime) {
+        return runtimes.remove(id, runtime);
+    }
+
     /** Removes and returns the runtime for {@code id}, or {@code null} if none — so the caller can dispose it. */
     public ModelRuntime removeAndGet(String id) {
         return runtimes.remove(id);

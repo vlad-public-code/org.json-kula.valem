@@ -121,7 +121,13 @@ public final class FilesystemAuditStore implements AuditStore {
 
     @Override
     public void deleteAudit(String modelId) throws IOException {
-        Files.deleteIfExists(auditFile(modelId));
+        Path file = auditFile(modelId);
+        Files.deleteIfExists(file);
+        try {
+            Files.deleteIfExists(file.getParent());   // the model directory, when the spec/state are already gone
+        } catch (java.nio.file.DirectoryNotEmptyException stillInUse) {
+            // a live model (or its spec) still uses the directory
+        }
     }
 
     @Override

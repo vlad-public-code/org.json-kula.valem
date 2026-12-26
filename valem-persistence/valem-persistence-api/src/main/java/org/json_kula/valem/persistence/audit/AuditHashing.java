@@ -8,11 +8,18 @@ import java.util.List;
  * SHA-256 hash-chaining for the audit trail. Each {@link AuditRecord} carries the hash of its
  * predecessor ({@link AuditRecord#prevHash}) and its own {@link AuditRecord#hash} over a
  * <em>canonical</em> projection of its content plus that predecessor hash. Chaining makes the trail
- * <b>tamper-evident</b>: altering, reordering, or deleting any record breaks every hash from that
- * point on, which {@link AuditStore#verify} detects.
+ * <b>hash-chained</b>: altering, reordering, or deleting a record in the middle breaks every hash from that
+ * point on, which {@link AuditStore#verify} detects. The hash is unkeyed and has no external anchor, so it does NOT
+ * detect tail truncation or a rewrite of the last record(s) with recomputed hashes; see the security model.
  *
  * <p>The canonical form sorts object keys (both record properties and JSON map entries) so the hash
  * is stable across store round-trips and independent of serialisation order.
+ *
+ * <p><b>Versioning.</b> Null fields are omitted from the canonical form. A record whose
+ * {@link AuditRecord#actor} is null therefore hashes exactly as it did before that field existed
+ * (old chains verify unchanged); a record with an actor carries one extra labelled member
+ * {@code "actor":"..."} in the hashed JSON, so altering, adding or removing an actor breaks the chain.
+ * Chains may mix both kinds of record.
  */
 public final class AuditHashing {
 

@@ -68,7 +68,9 @@ public record SpecEvolution(
         List<String>            removeConstants,    // constant names to drop (rejected if referenced)
         List<TestCase>          newTests,           // full replacement of the embedded test list (null = keep)
         LibraryLayer            newLibrary,         // replaces THIS MODEL'S OWN library layer (null = keep)
-        boolean                 clearLibrary        // true drops the own layer (newLibrary must be null)
+        boolean                 clearLibrary,       // true drops the own layer (newLibrary must be null)
+        Map<String, JsonNode>   upsertExtensions,   // extension section name → raw JSON (wholesale per name)
+        List<String>            removeExtensions    // extension section names to drop
 ) {
     /** A component upsert: place {@code component} within {@code viewId} at the given location. */
     public record ComponentUpsert(String viewId, String parentId, String beforeId, JsonNode component) {
@@ -137,7 +139,9 @@ public record SpecEvolution(
             @JsonProperty("upsertConstants")       Map<String, JsonNode>    upsertConstants,
             @JsonProperty("removeConstants")       List<String>             removeConstants,
             @JsonProperty("newTests")              List<TestCase>           newTests,
-            @JsonProperty("newLibrary")            JsonNode                 newLibrary) {
+            @JsonProperty("newLibrary")            JsonNode                 newLibrary,
+            @JsonProperty("upsertExtensions")      Map<String, JsonNode>    upsertExtensions,
+            @JsonProperty("removeExtensions")      List<String>             removeExtensions) {
         return new SpecEvolution(
                 newVersion,
                 removeDerivations     != null ? List.copyOf(removeDerivations)     : List.of(),
@@ -174,7 +178,9 @@ public record SpecEvolution(
                 removeConstants       != null ? List.copyOf(removeConstants)       : List.of(),
                 newTests              != null ? List.copyOf(newTests)              : null,
                 readOwnLayer(newLibrary),
-                newLibrary != null && newLibrary.isNull());
+                newLibrary != null && newLibrary.isNull(),
+                upsertExtensions != null ? new LinkedHashMap<>(upsertExtensions) : Map.of(),
+                removeExtensions != null ? List.copyOf(removeExtensions)         : List.of());
     }
 
     /** Normalizes an explicit JSON {@code null} ({@link JsonNode#isNull()}) to a Java {@code null}. */
@@ -229,6 +235,7 @@ public record SpecEvolution(
         Map<String, JsonNode>    constants       = evolveConstants(base);
         List<TestCase>           tests           = newTests != null ? newTests : base.tests();
         LibrarySpec              library         = evolveLibrary(base);
+        Map<String, JsonNode>    extensions      = evolveExtensions(base);
 
         ModelSpec evolved = ModelSpec.of(
                 base.id(), version, schema,
@@ -239,7 +246,8 @@ public record SpecEvolution(
                 base.lineage(),    // carry pinned provenance forward
                 null,   // initialState (removed)
                 null,   // actions (removed)
-                library);
+                library,
+                extensions);
 
         // Against the EVOLVED spec, so one evolution may retire a function and rewrite its callers.
         guardLibraryDrops(base, evolved);
@@ -581,6 +589,26 @@ public record SpecEvolution(
         throw new IllegalArgumentException(
                 "SpecEvolution: newLibrary drops " + detail
                 + ". Keep the export, or remove the expressions that call it in the same evolution.");
+    }
+
+    // ── Extensions evolution ─────────────────────────────────────────────────────
+
+    /** Removes then upserts opaque extension sections; the core does not interpret them. */
+    private Map<String, JsonNode> evolveExtensions(ModelSpec base) {
+        if (upsertExtensions.isEmpty() && removeExtensions.isEmpty()) return base.extensions();
+        ModelSpec.requireNoReservedNames(upsertExtensions.keySet());
+        Map<String, JsonNode> result = new LinkedHashMap<>(base.extensions());
+        for (String name : removeExtensions) result.remove(name);
+        for (Map.Entry<String, JsonNode> e : upsertExtensions.entrySet()) {
+            if (e.getKey() == null || e.getKey().isBlank() || e.getKey().startsWith("_")) {
+                throw new IllegalArgumentException(
+                        "SpecEvolution: upsertExtensions name '" + e.getKey()
+                        + "' must be non-blank and must not start with '_'");
+            }
+            if (e.getValue() == null || e.getValue().isNull()) result.remove(e.getKey());
+            else result.put(e.getKey(), e.getValue());
+        }
+        return result;
     }
 
     // ── Constants evolution ──────────────────────────────────────────────────────

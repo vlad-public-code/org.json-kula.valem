@@ -79,7 +79,7 @@ close, and stops permanently once you call `close()`.
 | `patch(id, ops, viewId?)` / `setField(id, path, value)` | `POST /models/{id}/mutations/patch` |
 | `explain(id, path)` | `GET /models/{id}/explain/{path}` |
 | `audit(id, {path, from, to, limit})` | `GET /models/{id}/audit` |
-| `verifyAudit(id)` | `GET /models/{id}/audit/verify` (tamper-evident hash chain) |
+| `verifyAudit(id)` | `GET /models/{id}/audit/verify` (hash chain) |
 | `history(id)` / `effectiveSchema(id, path)` | `GET /models/{id}/history` · `/schema/{path}` |
 | `snapshot(id)` / `restore(id, snap)` | `POST /models/{id}/snapshot` · `/restore` |
 | `evolveSpec(id, evolution)` | `POST /models/{id}/spec/evolve` |

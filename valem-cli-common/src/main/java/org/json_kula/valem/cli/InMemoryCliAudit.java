@@ -49,6 +49,13 @@ final class InMemoryCliAudit implements ModelService.AuditSink, ModelService.Aud
     public void record(String modelId, String modelVersion, String source,
                        Map<String, JsonNode> mutations,
                        ModelRuntime.MutationResult result, Instant at) {
+        record(modelId, modelVersion, source, null, mutations, result, at);
+    }
+
+    @Override
+    public void record(String modelId, String modelVersion, String source, String actor,
+                       Map<String, JsonNode> mutations,
+                       ModelRuntime.MutationResult result, Instant at) {
         long sequence = sequences.computeIfAbsent(modelId, k -> new AtomicLong()).getAndIncrement();
         ObjectNode rec = mapper.createObjectNode();
         rec.put("modelId", modelId);
@@ -56,6 +63,7 @@ final class InMemoryCliAudit implements ModelService.AuditSink, ModelService.Aud
         rec.put("timestamp", at == null ? null : at.toString());
         rec.put("modelVersion", modelVersion);
         rec.put("source", source);
+        if (actor != null) rec.put("actor", actor);
         rec.set("mutations", mapper.valueToTree(mutations));
         rec.set("derivedUpdated", mapper.valueToTree(result.derivedUpdated()));
         rec.set("flaggedConstraints", mapper.valueToTree(

@@ -161,6 +161,119 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
     }
 
     /**
+     * Hook invoked, under the model's lock, after a model's <b>spec</b> is first stored
+     * ({@link #createModel}) or changed ({@link #evolveSpec}), so a host can persist it. This is what lets
+     * a model created programmatically (e.g. by a plugin effect executor calling {@code createModel})
+     * survive a restart without each plugin re-implementing spec persistence.
+     * {@code baseline} is the post-seeding snapshot on create (always supplied, so a model with no
+     * root {@code $} default still has a baseline to restore) and {@code null} on evolution. Not invoked
+     * by {@link #loadModel}. Implementations must handle their own errors (log + degrade).
+     */
+    @FunctionalInterface
+    public interface SpecPersister {
+        void persist(String modelId, ModelSpec spec, Snapshot baseline);
+
+        /**
+         * Called once after a model was deleted ({@link ModelService#deleteModel}, whichever caller asked), so a
+         * host removes the persisted spec/state. Runs under the model's lock, after the authorization hook allowed
+         * the delete and BEFORE the runtime leaves the registry, so no same-id create or write can interleave.
+         * Not called for a denied delete. An implementation that cannot remove the persisted data must THROW:
+         * the delete is then aborted ({@link ModelDeleteFailedException}), the model stays registered and the
+         * delete can be retried, instead of the model silently resurrecting at the next restart. Must be
+         * idempotent. Default: nothing.
+         */
+        default void delete(String modelId) {}
+    }
+
+    /** Observer of completed model deletions; see {@link #addDeleteListener}. */
+    @FunctionalInterface
+    public interface DeleteListener {
+        /** The model with this id was deleted and its persisted entry (if a persister is installed) removed. */
+        void onDeleted(String modelId);
+
+        /**
+         * As {@link #onDeleted(String)}, also carrying what the caller asked to be removed (for example
+         * {@link DeleteOptions#deleteAudit()}). {@link ModelService} always calls this one; the default delegates
+         * to {@link #onDeleted(String)}, so an existing listener keeps working and simply ignores the options.
+         */
+        default void onDeleted(String modelId, DeleteOptions options) {
+            onDeleted(modelId);
+        }
+    }
+
+    private final java.util.concurrent.CopyOnWriteArrayList<DeleteListener> deleteListeners =
+            new java.util.concurrent.CopyOnWriteArrayList<>();
+
+    /**
+     * Registers a listener fired after a model was deleted through {@link #deleteModel} (the one place every
+     * caller - REST, MCP, console, Java API - goes through). It runs after the authorization hook allowed the
+     * delete, after the runtime was removed and the {@link SpecPersister} was told, outside the model lock.
+     * A listener that throws is logged and does not affect the delete or other listeners. A denied or failed
+     * delete (unknown model, persisted data not removable) fires nothing. Listeners run while the id's lifecycle
+     * lock is held, so a same-id create waits for them (a listener cleaning up "its" id can never wipe a newly
+     * created model's data); a listener must therefore not create or delete models itself. Use it to delete artifacts derived from the model.
+     */
+    public void addDeleteListener(DeleteListener listener) {
+        if (listener != null) deleteListeners.add(listener);
+    }
+
+    /** Removes a listener added with {@link #addDeleteListener}; unknown listeners are ignored. */
+    public void removeDeleteListener(DeleteListener listener) {
+        deleteListeners.remove(listener);
+    }
+
+    private void fireDeleted(String id, DeleteOptions options) {
+        for (DeleteListener l : deleteListeners) {
+            try { l.onDeleted(id, options); }
+            catch (RuntimeException e) { log.warn("delete listener failed for '{}': {}", id, e.toString()); }
+        }
+    }
+
+    /**
+     * Per-id lifecycle lock (striped): serialises create and delete of the same id, delete listeners included,
+     * so a same-id create cannot interleave between a delete's removal and its cleanup. Always taken BEFORE a
+     * model's own monitor, never inside it.
+     */
+    private final java.util.concurrent.locks.ReentrantLock[] lifecycleLocks = newLifecycleLocks();
+
+    private static java.util.concurrent.locks.ReentrantLock[] newLifecycleLocks() {
+        var locks = new java.util.concurrent.locks.ReentrantLock[64];
+        for (int i = 0; i < locks.length; i++) locks[i] = new java.util.concurrent.locks.ReentrantLock();
+        return locks;
+    }
+
+    private java.util.concurrent.locks.ReentrantLock lifecycleLock(String id) {
+        return lifecycleLocks[(id.hashCode() & 0x7fffffff) % lifecycleLocks.length];
+    }
+
+    /**
+     * Called first inside every {@code synchronized (rt)} block that writes. A delete removes the runtime from
+     * the registry while holding that same monitor, so "still the registered instance" is the removed flag: a
+     * mutation, fold-back, timer or evolution that waited on the lock behind a delete is rejected here and can
+     * neither persist nor audit anything after the delete.
+     */
+    private void assertLive(String id, ModelRuntime rt) {
+        if (registry.find(id).orElse(null) != rt) {
+            throw new ModelNotFoundException(id, "deleted");
+        }
+    }
+
+    private volatile SpecPersister specPersister;
+
+    /** Registers the spec-persist hook (or {@code null} to disable; default none). Used by the API layer. */
+    public void setSpecPersister(SpecPersister persister) {
+        this.specPersister = persister;
+    }
+
+    /** The baseline is a Supplier so the deep-copy snapshot is only built when a persister is installed. */
+    private void persistSpecUnderLock(String id, ModelSpec spec, java.util.function.Supplier<Snapshot> baseline) {
+        SpecPersister p = specPersister;
+        if (p == null) return;
+        try { p.persist(id, spec, baseline.get()); }
+        catch (RuntimeException e) { log.warn("spec persister failed for '{}': {}", id, e.toString()); }
+    }
+
+    /**
      * Hook invoked, under the model's lock, immediately after a mutation commits, carrying the full
      * cycle result (mutations, re-evaluated derivations, traces, flags, effects) so the shell can
      * append a durable, append-only {@code AuditRecord}. Runs in the same lock hold as
@@ -172,6 +285,36 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
         void record(String modelId, String modelVersion, String source,
                     Map<String, JsonNode> mutations,
                     ModelRuntime.MutationResult result, Instant at);
+
+        /**
+         * As above, also carrying the caller's opaque {@code actor} (nullable). A sink that stores the actor
+         * overrides this method. The default serves actor-less writes (it delegates to the old method) but
+         * THROWS for a non-null actor: silently dropping the attribution from the audit trail is worse than
+         * refusing the write. {@link ModelService} checks this before applying an actor-attributed write, so
+         * the failure happens before anything is committed.
+         *
+         * @throws UnsupportedOperationException if {@code actor} is non-null and this sink does not override
+         */
+        default void record(String modelId, String modelVersion, String source, String actor,
+                            Map<String, JsonNode> mutations,
+                            ModelRuntime.MutationResult result, Instant at) {
+            if (actor != null) {
+                throw new UnsupportedOperationException("AuditSink " + getClass().getName()
+                        + " does not override the actor-carrying record(...) and would drop the actor");
+            }
+            record(modelId, modelVersion, source, mutations, result, at);
+        }
+
+        /** True when this sink overrides the actor-carrying {@code record}, i.e. keeps the actor. */
+        default boolean carriesActor() {
+            try {
+                return getClass().getMethod("record", String.class, String.class, String.class, String.class,
+                        Map.class, ModelRuntime.MutationResult.class, Instant.class)
+                        .getDeclaringClass() != AuditSink.class;
+            } catch (NoSuchMethodException | SecurityException e) {
+                return false;
+            }
+        }
     }
 
     private volatile AuditSink auditSink;
@@ -197,21 +340,150 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
 
     private volatile AuditReader auditReader;
 
+    /** Error code of the denial produced when the {@link AuthorizationHook} throws or returns null. */
+    public static final String HOOK_ERROR_CODE = "authorization-hook-error";
+
+    private volatile AuthorizationHook authorizationHook = AuthorizationHook.discover();
+
+    /** Re-entrancy guard: set while a hook is running on this thread. */
+    private static final ThreadLocal<Boolean> IN_HOOK = new ThreadLocal<>();
+
+    /**
+     * Installs the pre-write policy hook. Without a call the first {@code ServiceLoader}-discovered
+     * {@link AuthorizationHook} is used, else allow-all; the Spring layer installs an {@code AuthorizationHook}
+     * bean through this method (a bean wins over a ServiceLoader provider). The choice is logged at INFO.
+     *
+     * <p><b>{@code null} means allow-all</b>, deliberately: it is how an embedder switches policy off. It also
+     * silently discards a hook discovered through {@code ServiceLoader}, so a deployment that relies on a hook
+     * should never pass a value that can be null.
+     *
+     * <p><b>Contract.</b> The hook runs under the model lock and must be fast, do no I/O and never block: a
+     * slow hook holds every writer of that model (and, on a host with one carrier thread, the whole service).
+     * It must not call back into {@code ModelService}: a re-entrant write attempted from a hook on the same
+     * thread is refused (fail closed, code {@value #HOOK_ERROR_CODE}).
+     */
+    public void setAuthorizationHook(AuthorizationHook hook) {
+        this.authorizationHook = hook == null ? AuthorizationHook.ALLOW_ALL : hook;
+        log.info("AuthorizationHook: {} (installed explicitly, e.g. Spring bean)",
+                hook == null ? "allow-all" : hook.getClass().getName());
+    }
+
+    /** The hook currently in force (never null). */
+    public AuthorizationHook authorizationHook() { return authorizationHook; }
+
+    private void authorizeUnderLock(String modelId, String actor, String source, Map<String, JsonNode> values) {
+        authorizeUnderLock(modelId, actor, source, values, null, null);
+    }
+
+    /**
+     * Asks the hook to approve a write before anything is applied. A denial, a hook exception or a null answer
+     * throws {@link AuthorizationDeniedException} (fail closed); the caller holds the model lock, so the model
+     * is untouched. {@code values} is copied: the hook cannot alter the real write.
+     */
+    private void authorizeUnderLock(String modelId, String actor, String source, Map<String, JsonNode> values,
+                                    String origin, WriteRequest.SpecChange specChange) {
+        authorizeUnderLock(modelId, actor, source, values, origin, specChange, null);
+    }
+
+    private void authorizeUnderLock(String modelId, String actor, String source, Map<String, JsonNode> values,
+                                    String origin, WriteRequest.SpecChange specChange, String effectId) {
+        if (Boolean.TRUE.equals(IN_HOOK.get())) {
+            log.error("re-entrant write from inside an AuthorizationHook for model '{}' (source {}); refused",
+                    modelId, source);
+            throw new AuthorizationDeniedException(modelId, source, new AuthorizationDecision.Reason(
+                    HOOK_ERROR_CODE, "re-entrant write from an authorization hook; write refused", null));
+        }
+        AuthorizationHook hook = authorizationHook;
+        if (hook == AuthorizationHook.ALLOW_ALL) return;
+        java.util.List<String> paths = new java.util.ArrayList<>();
+        Map<String, JsonNode> copy = new java.util.LinkedHashMap<>();
+        if (values != null) {
+            for (Map.Entry<String, JsonNode> e : values.entrySet()) {
+                String canonical = org.json_kula.valem.core.state.PathConverter.toCanonicalAddress(e.getKey());
+                paths.add(canonical);
+                copy.put(canonical, e.getValue() == null ? null : e.getValue().deepCopy());
+            }
+        }
+        AuthorizationDecision decision;
+        IN_HOOK.set(Boolean.TRUE);
+        try {
+            decision = hook.authorize(new WriteRequest(modelId, actor, source, paths, copy, origin, specChange, effectId));
+        } catch (RuntimeException | Error e) {
+            log.error("AuthorizationHook threw for model '{}' (source {}); denying the write", modelId, source, e);
+            throw new AuthorizationDeniedException(modelId, source, new AuthorizationDecision.Reason(
+                    HOOK_ERROR_CODE, "authorization hook failed; write refused", null));
+        } finally {
+            IN_HOOK.remove();
+        }
+        if (decision == null) {
+            log.error("AuthorizationHook returned null for model '{}' (source {}); denying the write", modelId, source);
+            throw new AuthorizationDeniedException(modelId, source, new AuthorizationDecision.Reason(
+                    HOOK_ERROR_CODE, "authorization hook gave no decision; write refused", null));
+        }
+        if (!decision.allowed()) {
+            throw new AuthorizationDeniedException(modelId, source, decision.reason());
+        }
+    }
+
+    /**
+     * Asks the {@link AuthorizationHook} in force whether a write of {@code values} WOULD be allowed, on the same
+     * path as a real write (canonical addresses, fail closed), without writing or auditing anything. The answer
+     * covers authorization only: schema and constraints may still refuse the write, and the policy may change
+     * before a real one.
+     *
+     * @param source   one of {@link WriteSources}, except {@code init} and {@code evolve}: their decision depends
+     *                 on a spec change this method does not take
+     * @param effectId the effect a {@code foldback} or {@code effect-status} write would come from, else {@code null}
+     * @throws ModelNotFoundException   if the model does not exist
+     * @throws IllegalArgumentException if the source is unknown, or {@code init} or {@code evolve}
+     */
+    @Override
+    public AuthorizationDecision previewAuthorization(String id, String actor, String source,
+                                                      Map<String, JsonNode> values, String effectId) {
+        if (source == null || !WriteSources.PREVIEW_SOURCES.contains(source)) {
+            throw new IllegalArgumentException("source must be one of " + new java.util.TreeSet<>(WriteSources.PREVIEW_SOURCES)
+                    + ", got '" + source + "'");
+        }
+        ModelRuntime rt = requireRuntime(id);
+        synchronized (rt) {
+            assertLive(id, rt);
+            try {
+                authorizeUnderLock(id, actor, source, values, null, null, effectId);
+                return AuthorizationDecision.allow();
+            } catch (AuthorizationDeniedException e) {
+                return new AuthorizationDecision(false, e.reason());
+            }
+        }
+    }
+
     /** Registers the audit read hook (or {@code null} to disable audit querying). */
     public void setAuditReader(AuditReader reader) {
         this.auditReader = reader;
     }
 
     /**
+     * Refuses, before anything is committed, an actor-attributed write whose audit sink would silently drop
+     * the actor (it does not override the actor-carrying {@code record}).
+     */
+    private void requireActorCapableSink(String actor) {
+        AuditSink s = auditSink;
+        if (actor != null && s != null && !s.carriesActor()) {
+            throw new UnsupportedOperationException("AuditSink " + s.getClass().getName()
+                    + " does not override the actor-carrying record(...); refusing an actor-attributed write "
+                    + "that the audit trail would record without its actor");
+        }
+    }
+
+    /**
      * Appends a durable audit record under the caller-held model lock. No-op when no sink is
      * registered or the cycle produced no writes (e.g. an empty patch).
      */
-    private void auditUnderLock(ModelRuntime rt, String id, String source,
+    private void auditUnderLock(ModelRuntime rt, String id, String source, String actor,
                                 Map<String, JsonNode> mutations,
                                 ModelRuntime.MutationResult result, Instant at) {
         AuditSink s = auditSink;
         if (s != null && result != null && mutations != null && !mutations.isEmpty()) {
-            s.record(id, rt.model().spec().version(), source, mutations, result, at);
+            s.record(id, rt.model().spec().version(), source, actor, mutations, result, at);
         }
     }
 
@@ -319,6 +591,7 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
         ModelRuntime rt = registry.find(id).orElse(null);
         if (rt == null) return 0;
         synchronized (rt) {
+            if (registry.find(id).orElse(null) != rt) return 0;   // deleted meanwhile
             return rt.reconcileEffects();
         }
     }
@@ -339,6 +612,7 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
         acquireMutationSlot(id);
         try {
             synchronized (rt) {
+                assertLive(id, rt);
                 var decision = rt.resolveFoldback(effectId, firedKey);
                 Map<String, JsonNode> writes = switch (decision) {
                     case CURRENT    -> appliedWrites;
@@ -346,10 +620,11 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
                     case SUPERSEDED -> Map.of();
                 };
                 if (writes != null && !writes.isEmpty()) {
+                    authorizeUnderLock(id, null, WriteSources.FOLDBACK, writes, null, null, effectId);   // engine-originated: no actor
                     ModelRuntime.MutationResult result = rt.mutate(writes);
                     Instant now = Instant.now();
                     persistUnderLock(id, writes, now);
-                    auditUnderLock(rt, id, "foldback", writes, result, now);
+                    auditUnderLock(rt, id, "foldback", null, writes, result, now);
                     notifyChange(id, result);
                 }
                 if (decision == org.json_kula.valem.core.engine.EffectDispatcher.FoldbackDecision.SUPERSEDED) {
@@ -381,6 +656,17 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
      * @throws ConstraintEvaluator.ConstraintViolationException if creation-time defaults trigger a ROLLBACK constraint
      */
     public void createModel(ModelSpec spec) {
+        createModel(spec, null);
+    }
+
+    /**
+     * As {@link #createModel(ModelSpec)}, attributing the creation to {@code actor} (opaque, nullable). The
+     * {@link AuthorizationHook} is asked first with source {@code init} and no paths; on a denial nothing is
+     * compiled or registered.
+     */
+    public void createModel(ModelSpec spec, String actor) {
+        authorizeUnderLock(spec.id(), actor, WriteSources.INIT, Map.of(), null,
+                new WriteRequest.SpecChange(null, spec));
         // Compile every expression of this spec in a single javac invocation up front, into the
         // shared cache. Validation, the runtime, and any self-tests below all read that same cache,
         // so each expression compiles exactly once (in this batch) instead of once per pass.
@@ -410,6 +696,16 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
         // Register BEFORE seeding — creation-time defaults can fire effects (e.g. a $-seeded status
         // that arms a timer), and those effects fold back via mutate(), which must be able to resolve
         // this model. Atomic registration also guards two concurrent creates with the same id.
+        var life = lifecycleLock(spec.id());
+        life.lock();   // a delete of this id finishes (listeners included) before this create registers
+        try {
+            registerAndSeed(spec, runtime);
+        } finally {
+            life.unlock();
+        }
+    }
+
+    private void registerAndSeed(ModelSpec spec, ModelRuntime runtime) {
         if (!registry.registerIfAbsent(spec.id(), runtime)) {
             throw new ModelAlreadyExistsException(spec.id());
         }
@@ -428,10 +724,13 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
                 // would otherwise stay null forever. Same guarantee loadModel() already gives a cold-loaded
                 // model: recompute every EAGER derivation once so GET /state is complete from the first read.
                 runtime.recomputeAllDerivations();
+                // Persist spec + baseline snapshot in the same lock hold, so any mutation-log entry
+                // written by a concurrent fold-back lands after them.
+                persistSpecUnderLock(spec.id(), spec, runtime::snapshot);
             }
         } catch (RuntimeException e) {
             // Seeding violated the schema / a ROLLBACK constraint — undo the registration.
-            registry.remove(spec.id());
+            registry.remove(spec.id(), runtime);
             mutationQueues.invalidate(spec.id());
             throw e;
         }
@@ -473,16 +772,62 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
      * @throws ConstraintEvaluator.ConstraintViolationException on ROLLBACK constraint violation
      */
     public MutationOutcome mutate(String id, Map<String, JsonNode> mutations) {
+        return mutate(id, mutations, null);
+    }
+
+    /**
+     * As {@link #mutate(String, Map)}, attributing the write to {@code actor} (opaque, nullable; never
+     * authenticated here). The actor is passed to the {@link AuthorizationHook} and recorded in the audit.
+     *
+     * @throws AuthorizationDeniedException if the hook refuses the write (nothing changes)
+     */
+    public MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor) {
+        return mutate(id, mutations, actor, WriteSources.CLIENT, null);
+    }
+
+    /**
+     * As {@link #mutate(String, Map, String)} for an engine-originated write that names its own
+     * {@linkplain WriteSources source} ({@code effect-status}, {@code watch}, {@code link}, {@code card}) so a
+     * policy can tell it from a client write. Engine writes pass a {@code null} actor.
+     */
+    public MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor, String source) {
+        return mutate(id, mutations, actor, source, null);
+    }
+
+    /**
+     * As above, also naming the {@code origin}: the id of the model whose effect performs the write (set for
+     * source {@code link}; {@code null} otherwise). Allowed sources: {@code client}, {@code effect-status},
+     * {@code watch}, {@code link}, {@code card}; the other sources have their own entry points.
+     *
+     * @throws IllegalArgumentException if {@code source} is not one of the allowed sources
+     */
+    public MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor, String source,
+                                  String origin) {
+        return mutate(id, mutations, actor, source, origin, null);
+    }
+
+    /**
+     * As above, also naming the {@code effectId} of the effect performing an {@code effect-status} write (so a
+     * policy can tell which effect's bookkeeping it is); {@code null} when unknown or not applicable.
+     */
+    public MutationOutcome mutate(String id, Map<String, JsonNode> mutations, String actor, String source,
+                                  String origin, String effectId) {
+        if (source == null || !WriteSources.MUTATE_SOURCES.contains(source)) {
+            throw new IllegalArgumentException("source '" + source + "' is not a mutate source");
+        }
         ModelRuntime rt = requireRuntime(id);
         acquireMutationSlot(id);
         try {
             synchronized (rt) {
+                assertLive(id, rt);
+                requireActorCapableSink(actor);
+                authorizeUnderLock(id, actor, source, mutations, origin, null, effectId);
                 ModelRuntime.MutationResult result = rt.mutate(mutations);
                 // Persist inside the lock, with an in-lock timestamp, so concurrent mutations
                 // append to the ordered log in the same order they committed in memory (F-T2).
                 Instant now = Instant.now();
                 persistUnderLock(id, mutations, now);
-                auditUnderLock(rt, id, "client", mutations, result, now);
+                auditUnderLock(rt, id, source, actor, mutations, result, now);
                 notifyChange(id, result);
                 // Reuse the snapshot captured at commit instead of taking a second deep copy (CPU-4).
                 return new MutationOutcome(result, rt.lastCommittedSnapshot(), mutations);
@@ -501,10 +846,22 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
      * @throws ConstraintEvaluator.ConstraintViolationException on ROLLBACK constraint violation
      */
     public MutationOutcome patchMutate(String id, JsonNode patchDoc) {
+        return patchMutate(id, patchDoc, null);
+    }
+
+    /**
+     * As {@link #patchMutate(String, JsonNode)}, attributing the write to {@code actor}. The hook sees the
+     * paths and values the patch translates to (source {@code patch}); an empty translation is not a write and
+     * is not submitted.
+     *
+     * @throws AuthorizationDeniedException if the hook refuses the write (nothing changes)
+     */
+    public MutationOutcome patchMutate(String id, JsonNode patchDoc, String actor) {
         ModelRuntime rt = requireRuntime(id);
         acquireMutationSlot(id);
         try {
         synchronized (rt) {
+            assertLive(id, rt);
             ObjectNode baseDocCopy = rt.stateView().baseDoc().deepCopy();
             JsonNode patched;
             try {
@@ -521,10 +878,12 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
                         new ModelRuntime.MutationResult(true, List.of(), List.of(), List.of(), List.of(), List.of(), List.of()),
                         rt.snapshot(), Map.of());
             }
+            requireActorCapableSink(actor);
+            authorizeUnderLock(id, actor, "patch", mutations);
             ModelRuntime.MutationResult result = rt.mutate(mutations);
             Instant now = Instant.now();
             persistUnderLock(id, mutations, now);
-            auditUnderLock(rt, id, "patch", mutations, result, now);
+            auditUnderLock(rt, id, "patch", actor, mutations, result, now);
             notifyChange(id, result);
             return new MutationOutcome(result, rt.lastCommittedSnapshot(), mutations);
         }
@@ -724,10 +1083,26 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
 
     /** @throws ModelNotFoundException if the model does not exist */
     public void restore(String id, Snapshot snapshot) {
+        restore(id, snapshot, null);
+    }
+
+    /**
+     * As {@link #restore(String, Snapshot)}, attributing it to {@code actor}. The hook is asked with source
+     * {@code restore}, path {@code $} and the snapshot's base document as the value.
+     *
+     * @throws AuthorizationDeniedException if the hook refuses (nothing changes)
+     */
+    public void restore(String id, Snapshot snapshot, String actor) {
         ModelRuntime rt = requireRuntime(id);
         acquireMutationSlot(id);
         try {
             synchronized (rt) {
+                assertLive(id, rt);
+                if (authorizationHook != AuthorizationHook.ALLOW_ALL) {
+                    Map<String, JsonNode> whole = new java.util.LinkedHashMap<>();
+                    whole.put("$", snapshot == null ? null : snapshot.baseDoc());
+                    authorizeUnderLock(id, actor, "restore", whole);
+                }
                 rt.validateAndRestore(snapshot);
             }
         } finally {
@@ -744,11 +1119,37 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
      * @throws IllegalArgumentException if the evolution produces an invalid spec
      */
     public ModelSpec evolveSpec(String id, SpecEvolution evolution) {
+        return evolveSpec(id, evolution, null);
+    }
+
+    /**
+     * As {@link #evolveSpec(String, SpecEvolution)}, attributing it to {@code actor}. The hook is asked first
+     * with source {@code evolve}; paths and values are the evolution's backfill (the spec change itself is
+     * signalled by the source).
+     *
+     * @throws AuthorizationDeniedException if the hook refuses (nothing changes)
+     */
+    public ModelSpec evolveSpec(String id, SpecEvolution evolution, String actor) {
         ModelRuntime rt = requireRuntime(id);
         acquireMutationSlot(id);
         try {
             synchronized (rt) {
+                assertLive(id, rt);
                 ModelSpec current = rt.model().spec();
+
+                // The hook must see the spec change itself (a stripped constraint, a new effect), not only
+                // the backfill, so the evolved spec is computed first. An evolution that cannot be applied is
+                // still reported as unauthorized when the hook refuses (asked with no 'after').
+                ModelSpec     evolved;
+                try {
+                    evolved = evolution.applyTo(current);
+                } catch (RuntimeException e) {
+                    authorizeUnderLock(id, actor, WriteSources.EVOLVE, evolution.backfill(), null,
+                            new WriteRequest.SpecChange(current, null));
+                    throw e;
+                }
+                authorizeUnderLock(id, actor, WriteSources.EVOLVE, evolution.backfill(), null,
+                        new WriteRequest.SpecChange(current, evolved));
 
                 // Optimistic-concurrency precondition: reject a stale read-edit-POST race.
                 String expected = evolution.expectedVersion();
@@ -756,7 +1157,6 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
                     throw new SpecVersionConflictException(id, expected, current.version());
                 }
 
-                ModelSpec     evolved    = evolution.applyTo(current);
                 validateViewParses(evolved);
                 // Batch-compile any expressions the evolution introduced; unchanged ones are already
                 // in the shared cache, so this only pays for what actually changed.
@@ -792,6 +1192,7 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
                 newRuntime.recomputeAllDerivations();
 
                 registry.register(id, newRuntime);
+                persistSpecUnderLock(id, evolved, () -> null);
                 notifyEvolve(id, evolved);
                 return evolved;
             }
@@ -1030,12 +1431,63 @@ public class ModelService implements ModelOperations, ChangeSubscribable {
 
     /** @throws ModelNotFoundException if the model does not exist */
     public void deleteModel(String id) {
-        ModelRuntime removed = registry.removeAndGet(id);
-        if (removed == null) throw new ModelNotFoundException(id);
-        // Release the runtime's per-instance compiled-expression references so their classes become
-        // reclaimable (a no-op for a server model that borrows the shared server-lifetime cache).
-        removed.dispose();
-        mutationQueues.invalidate(id);
+        deleteModel(id, null);
+    }
+
+    /** As {@link #deleteModel(String, String, DeleteOptions)} with {@link DeleteOptions#DEFAULT} (audit kept). */
+    public void deleteModel(String id, String actor) {
+        deleteModel(id, actor, DeleteOptions.DEFAULT);
+    }
+
+    /**
+     * Deletes a model. The authorization decision (source {@code delete}, no paths), the removal of the persisted
+     * spec/state ({@link SpecPersister#delete}) and the removal from the registry all happen under the model's
+     * own lock, in that order, so no write can interleave and nothing is persisted or audited after the delete:
+     * a mutation, fold-back or timer that was waiting for the lock is rejected with
+     * {@link ModelNotFoundException}. The id's lifecycle lock is held throughout (listeners included), so a
+     * same-id create waits and can never have its spec or audit wiped by this delete.
+     *
+     * <p>Every route removes the live model and its persisted spec/state; the audit trail is removed only when
+     * {@code options.deleteAudit()} (the REST route). Delete listeners receive the options.
+     *
+     * @throws ModelNotFoundException       if the model does not exist
+     * @throws AuthorizationDeniedException if the hook refuses (nothing removed)
+     * @throws ModelDeleteFailedException   if the persisted data could not be removed (model kept; retry)
+     */
+    public void deleteModel(String id, String actor, DeleteOptions options) {
+        DeleteOptions opts = options == null ? DeleteOptions.DEFAULT : options;
+        var life = lifecycleLock(id);
+        life.lock();
+        try {
+            ModelRuntime rt = requireRuntime(id);
+            synchronized (rt) {
+                assertLive(id, rt);
+                authorizeUnderLock(id, actor, WriteSources.DELETE, Map.of());
+                SpecPersister p = specPersister;
+                if (p != null) {
+                    // BEFORE the registry removal: while the id is still taken no same-id create can persist
+                    // its own spec/baseline that this delete would then wipe.
+                    try { p.delete(id); }
+                    catch (RuntimeException e) {
+                        log.error("Persisted data of model '{}' could not be removed; delete aborted, model kept: {}",
+                                id, e.toString());
+                        throw new ModelDeleteFailedException(id, e);
+                    }
+                }
+                if (!registry.remove(id, rt)) throw new ModelNotFoundException(id, "deleted");
+                mutationQueues.invalidate(id);
+            }
+            // Release the runtime's per-instance compiled-expression references so their classes become
+            // reclaimable (a no-op for a server model that borrows the shared server-lifetime cache).
+            rt.dispose();
+            if (registry.contains(id)) {
+                log.warn("Model '{}' was re-registered outside createModel during its delete; listeners skipped", id);
+                return;
+            }
+            fireDeleted(id, opts);
+        } finally {
+            life.unlock();
+        }
     }
 
     // ── Blob ──────────────────────────────────────────────────────────────────

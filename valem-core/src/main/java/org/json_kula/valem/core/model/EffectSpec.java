@@ -12,6 +12,10 @@ import java.util.Map;
  * A declarative effect — the pure core emits an <em>effect request</em> as data; a shell (selected by
  * {@link Executor}) executes it. Unifies the old {@code actions} feature ({@code executor: caller})
  * with I/O-capable external effects ({@code executor: server}). The core never performs I/O.
+ *
+ * <p>{@code config} is an optional free-form JSON value that belongs to the effect's kind: a pluggable
+ * {@code EffectKind} reads it in {@code validate}/{@code resolve} (and may copy it into
+ * {@code EffectRequest.Plugin#params}); the built-in kinds ignore it. It is serialized only when present.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
 public record EffectSpec(
@@ -34,6 +38,7 @@ public record EffectSpec(
         String afterMs,                    // timer executor: JSONata -> relative delay in milliseconds
         TargetSpec target,                 // server executor: composition link to another model (alt. to request.url)
         String body,                       // server executor (target write-link): JSONata -> value written at target.path
+        JsonNode config,                   // free-form, kind-specific configuration; null when absent (built-in kinds ignore it)
         Origin origin                      // read-only: which ancestor contributed this effect (set by TemplateMaterializer)
 ) {
     @JsonCreator
@@ -55,6 +60,7 @@ public record EffectSpec(
             @JsonProperty("afterMs")                      String afterMs,
             @JsonProperty("target")                       TargetSpec target,
             @JsonProperty("body")                         String body,
+            @JsonProperty("config")                       JsonNode config,
             @JsonProperty("origin")                       Origin origin
     ) {
         return new EffectSpec(
@@ -75,13 +81,14 @@ public record EffectSpec(
                 afterMs,
                 target,
                 body,
+                config != null && !config.isNull() && !config.isMissingNode() ? config : null,
                 origin);
     }
 
     /** Returns a copy of this effect stamped with {@code origin} (used by the TemplateMaterializer). */
     public EffectSpec withOrigin(Origin origin) {
         return new EffectSpec(id, executor, trigger, dedupeKey, request, responseSet, statusPath,
-                policy, emit, payload, requests, prompt, responseSchema, at, afterMs, target, body, origin);
+                policy, emit, payload, requests, prompt, responseSchema, at, afterMs, target, body, config, origin);
     }
 
     /**

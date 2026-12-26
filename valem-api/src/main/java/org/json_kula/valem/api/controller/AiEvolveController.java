@@ -40,7 +40,10 @@ public class AiEvolveController {
     @PostMapping("/models/{id}/spec/evolve/ai")
     ResponseEntity<?> evolveWithAi(
             @PathVariable("id") String id,
-            @RequestBody AiEvolveRequest req) {
+            @RequestBody AiEvolveRequest req,
+            @org.springframework.web.bind.annotation.RequestHeader(
+                    value = ModelController.ACTOR_HEADER, required = false) String actorHeader) {
+        final String actor = ModelController.actorOf(actorHeader);   // 400 on a malformed actor, before any work
 
         if (specGenerator.isEmpty()) {
             log.warn("AI evolve requested for model={} but LLM is not configured", id);
@@ -65,7 +68,7 @@ public class AiEvolveController {
         try {
             var evolution = specGenerator.get()
                     .generateEvolution(currentSpec, req.description(), includeView, e -> {});
-            ModelSpec evolved = service.evolveSpec(id, evolution);
+            ModelSpec evolved = service.evolveSpec(id, evolution, actor);
             log.info("AI evolve succeeded: modelId={} newVersion={}", id, evolved.version());
             return ResponseEntity.ok(Map.of("version", evolved.version(), "spec", evolved));
         } catch (LlmClient.LlmException e) {

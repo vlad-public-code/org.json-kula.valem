@@ -115,6 +115,21 @@ class ValemClientTest {
     }
 
     @Test
+    void withActor_sends_x_valem_actor_and_the_plain_client_does_not() throws Exception {
+        List<Recorded> reqs = new ArrayList<>();
+        String base = startServer(reqs, r -> new Object[]{200, "application/json", "[]"});
+        ValemClient plain = client(base, "k123");
+        ValemClient alice = plain.withActor("alice");
+        alice.listModels();
+        plain.listModels();
+        assertThat(reqs.get(0).headers().getFirst("X-Valem-Actor")).isEqualTo("alice");
+        assertThat(reqs.get(0).headers().getFirst("Authorization")).isEqualTo("Bearer k123");
+        assertThat(reqs.get(1).headers().getFirst("X-Valem-Actor")).isNull();
+        assertThat(plain.withActor("  ").listModels()).isEmpty();
+        assertThat(reqs.get(2).headers().getFirst("X-Valem-Actor")).isNull();
+    }
+
+    @Test
     void mutate_posts_address_map_and_forwards_x_view() throws Exception {
         List<Recorded> reqs = new ArrayList<>();
         String base = startServer(reqs, r -> new Object[]{200, "application/json",

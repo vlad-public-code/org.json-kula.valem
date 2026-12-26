@@ -30,6 +30,11 @@ import java.util.Map;
  * distinguishes how the cycle was initiated: {@code client}, {@code patch}, {@code foldback},
  * {@code init}, {@code restore}, or {@code evolve}.
  *
+ * <p>{@link #actor} is the optional, opaque identity the caller attached to the write (never
+ * interpreted or authenticated by Valem; engine-originated writes such as {@code foldback} carry none).
+ * It is part of the hash input only when non-null, so records without one hash exactly as they did
+ * before the field existed (see {@link AuditHashing}).
+ *
  * <p>The record is a plain Jackson-serialisable Java record — every backend stores it as JSON.
  */
 @JsonInclude(JsonInclude.Include.NON_NULL)
@@ -45,7 +50,8 @@ public record AuditRecord(
         List<String> dispatchedEffects,
         List<DerivationTrace> traces,
         String prevHash,
-        String hash
+        String hash,
+        String actor
 ) {
     public AuditRecord {
         mutations          = mutations          == null ? Map.of()  : Map.copyOf(mutations);
@@ -53,6 +59,15 @@ public record AuditRecord(
         flaggedConstraints = flaggedConstraints == null ? List.of() : List.copyOf(flaggedConstraints);
         dispatchedEffects  = dispatchedEffects  == null ? List.of() : List.copyOf(dispatchedEffects);
         traces             = traces             == null ? List.of() : List.copyOf(traces);
+    }
+
+    /** Pre-{@code actor} constructor: a record with no actor (hashes exactly as before the field existed). */
+    public AuditRecord(String modelId, long sequence, String timestamp, String modelVersion, String source,
+                       Map<String, JsonNode> mutations, List<String> derivedUpdated,
+                       List<String> flaggedConstraints, List<String> dispatchedEffects,
+                       List<DerivationTrace> traces, String prevHash, String hash) {
+        this(modelId, sequence, timestamp, modelVersion, source, mutations, derivedUpdated,
+                flaggedConstraints, dispatchedEffects, traces, prevHash, hash, null);
     }
 
     /**
@@ -71,6 +86,18 @@ public record AuditRecord(
                 flaggedConstraints, dispatchedEffects, traces, null, null);
     }
 
+    /** As {@link #of}, attributing the write to {@code actor} (nullable = no actor). */
+    public static AuditRecord of(
+            String modelId, Instant timestamp, String modelVersion, String source, String actor,
+            Map<String, JsonNode> mutations, List<String> derivedUpdated,
+            List<String> flaggedConstraints, List<String> dispatchedEffects,
+            List<DerivationTrace> traces) {
+        return new AuditRecord(modelId, 0L,
+                timestamp == null ? null : timestamp.toString(),
+                modelVersion, source, mutations, derivedUpdated,
+                flaggedConstraints, dispatchedEffects, traces, null, null, actor);
+    }
+
     /** Parses {@link #timestamp} back to an {@link Instant}, or {@code null} if unset/unparseable. */
     public Instant instant() {
         if (timestamp == null || timestamp.isBlank()) return null;
@@ -84,13 +111,13 @@ public record AuditRecord(
     /** Returns a copy of this record with the store-assigned monotonic sequence number. */
     public AuditRecord withSequence(long assigned) {
         return new AuditRecord(modelId, assigned, timestamp, modelVersion, source,
-                mutations, derivedUpdated, flaggedConstraints, dispatchedEffects, traces, prevHash, hash);
+                mutations, derivedUpdated, flaggedConstraints, dispatchedEffects, traces, prevHash, hash, actor);
     }
 
     /** Returns a copy of this record with the hash-chain fields set (see {@link AuditHashing}). */
     public AuditRecord withChain(String newPrevHash, String newHash) {
         return new AuditRecord(modelId, sequence, timestamp, modelVersion, source,
-                mutations, derivedUpdated, flaggedConstraints, dispatchedEffects, traces, newPrevHash, newHash);
+                mutations, derivedUpdated, flaggedConstraints, dispatchedEffects, traces, newPrevHash, newHash, actor);
     }
 
     /**

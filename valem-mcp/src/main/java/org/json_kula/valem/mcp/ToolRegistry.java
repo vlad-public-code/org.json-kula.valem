@@ -50,6 +50,7 @@ import java.io.InputStream;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
@@ -102,10 +103,175 @@ class ToolRegistry {
     private final DomainGuidanceCatalog guidanceCatalog;
 
     ToolRegistry(ModelOperations service, ObjectMapper mapper) {
+        this(service, mapper, discoverProviders());
+    }
+
+    /** As above, with exactly these provider tools registered after the built-ins (no ServiceLoader lookup). */
+    ToolRegistry(ModelOperations service, ObjectMapper mapper, List<McpToolProvider> providers) {
+        this(service, mapper, providers, true);
+    }
+
+    /**
+     * @param strict {@code true} (startup, the stdio server, the startup check): a provider whose
+     *               {@code tools()} throws, or whose tools are invalid or clash, fails construction. {@code false}
+     *               (each hosted MCP session): that provider is skipped with a WARN and the built-in tools and the
+     *               other providers keep working, so one flaky provider cannot break every new session.
+     */
+    ToolRegistry(ModelOperations service, ObjectMapper mapper, List<McpToolProvider> providers, boolean strict) {
         this.service = service;
         this.mapper  = mapper;
         this.guidanceCatalog = loadGuidanceCatalog(mapper);
         register();
+        registerProviders(providers, strict);
+    }
+
+    /** Names of provider-contributed tools, mapped to whether they declared {@code readOnly}. */
+    private final Map<String, Boolean> providerTools = new HashMap<>();
+    private volatile long providerTimeoutMs = ProviderSupport.configuredTimeoutMs();
+
+    /** Per-call deadline for provider tools (default 30 s, {@code -Dvalem.mcp.provider.timeout-ms}). */
+    void setProviderTimeoutMs(long ms) {
+        this.providerTimeoutMs = ms;
+    }
+
+    /** The providers listed through {@link java.util.ServiceLoader}. */
+    static List<McpToolProvider> discoverProviders() {
+        List<McpToolProvider> found = new ArrayList<>();
+        for (McpToolProvider p : java.util.ServiceLoader.load(McpToolProvider.class)) found.add(p);
+        return found;
+    }
+
+    /**
+     * Registers provider tools after the built-ins. In {@code strict} mode a clash with a built-in or another
+     * provider's tool, a missing annotation, a malformed/oversized schema, the reserved {@code actor} property or
+     * an exception from {@code tools()} throws, so a misconfigured plugin fails startup instead of silently
+     * shadowing a tool. In lenient mode (each hosted session) the same problems skip that provider with a WARN.
+     * A provider is registered all-or-nothing.
+     */
+    private void registerProviders(List<McpToolProvider> providers, boolean strict) {
+        Map<String, String> owner = new HashMap<>();
+        for (String builtin : tools.keySet()) owner.put(builtin, "the built-in tools");
+        McpToolContext ctx = new McpToolContext(new ProviderModelOperations(service), mapper);
+        for (McpToolProvider provider : providers) {
+            String who = "provider " + provider.getClass().getName();
+            List<Tool> pending = new ArrayList<>();
+            Map<String, Boolean> pendingReadOnly = new HashMap<>();
+            Map<String, String> pendingOwner = new HashMap<>();
+            try {
+                List<McpTool> contributed = provider.tools(ctx);
+                if (contributed == null) continue;
+                for (McpTool t : contributed) {
+                    if (t == null) throw new IllegalStateException(who + " returned a null tool");
+                    String prior = owner.containsKey(t.name()) ? owner.get(t.name()) : pendingOwner.get(t.name());
+                    if (prior != null) {
+                        throw new IllegalStateException("MCP tool name clash: " + who + " registers '" + t.name()
+                                + "' but it is already registered by " + prior
+                                + ". Rename the tool; Valem never shadows an existing tool.");
+                    }
+                    pendingOwner.put(t.name(), who);
+                    ObjectNode in = validatedInputSchema(who, t);
+                    McpToolAnnotations a = t.annotations();
+                    McpToolHandler h = t.handler();
+                    pending.add(new Tool(t.name(), t.title(), t.description(), in,
+                            t.outputSchema() == null ? null : t.outputSchema().deepCopy(),
+                            annotations(a.readOnly(), a.destructive(), a.idempotent()),
+                            args -> h.handle(args, actorArg(args))));
+                    pendingReadOnly.put(t.name(), a.readOnly());
+                }
+            } catch (Throwable failure) {
+                if (strict) {
+                    if (failure instanceof RuntimeException re) throw re;
+                    if (failure instanceof Error err) throw err;
+                    throw new IllegalStateException(who + " failed: " + ProviderSupport.sanitize(failure), failure);
+                }
+                log.warn("MCP: skipping {} for this session ({}: {})", who, failure.getClass().getSimpleName(),
+                        ProviderSupport.sanitize(failure));
+                continue;
+            }
+            for (Tool t : pending) {
+                tools.put(t.name(), t);
+                owner.put(t.name(), who);
+                providerTools.put(t.name(), pendingReadOnly.get(t.name()));
+            }
+        }
+    }
+
+    /** The provider tool's input schema, checked against the provider rules, with Valem's {@code actor} added. */
+    private ObjectNode validatedInputSchema(String who, McpTool t) {
+        ObjectNode in = t.inputSchema().deepCopy();
+        int size = in.toString().length();
+        if (size > ProviderSupport.MAX_INPUT_SCHEMA_BYTES) {
+            throw new IllegalStateException(who + " tool '" + t.name() + "' has an inputSchema of " + size
+                    + " characters; the limit is " + ProviderSupport.MAX_INPUT_SCHEMA_BYTES);
+        }
+        if (containsRef(in)) {
+            throw new IllegalStateException(who + " tool '" + t.name() + "' uses $ref in its inputSchema; "
+                    + "schemas must be self-contained (inline the definition)");
+        }
+        if (!in.has("type")) in.put("type", "object");
+        JsonNode props = in.get("properties");
+        ObjectNode propsObj = props instanceof ObjectNode o ? o : in.putObject("properties");
+        if (propsObj.has("actor")) {
+            throw new IllegalStateException(who + " tool '" + t.name() + "' declares the property 'actor', which is "
+                    + "reserved: Valem adds it to every provider tool and passes the validated value to the handler");
+        }
+        stringProp(propsObj, "actor", ACTOR_DESCRIPTION);
+        return in;
+    }
+
+    private static boolean containsRef(JsonNode n) {
+        if (n.isObject()) {
+            if (n.has("$ref") || n.has("$dynamicRef") || n.has("$recursiveRef")) return true;
+            for (JsonNode child : n) if (containsRef(child)) return true;
+        } else if (n.isArray()) {
+            for (JsonNode child : n) if (containsRef(child)) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Runs one provider tool on the dedicated bounded executor with a deadline, so a provider that blocks or loops
+     * cannot pin the calling (carrier) thread. Failures return a sanitised {@code isError} result.
+     */
+    private ObjectNode callProvider(Tool tool, JsonNode args) {
+        boolean readOnly = Boolean.TRUE.equals(providerTools.get(tool.name()));
+        java.util.concurrent.Callable<Object> task = readOnly
+                ? () -> ProviderModelOperations.asReadOnlyCall(() -> tool.handler().handle(args))
+                : () -> tool.handler().handle(args);
+        java.util.concurrent.Future<Object> future;
+        try {
+            future = ProviderSupport.executor().submit(task);
+        } catch (java.util.concurrent.RejectedExecutionException busy) {
+            log.warn("MCP: provider tool '{}' rejected, the provider executor is saturated", tool.name());
+            return plainError("The tool '" + tool.name() + "' is busy; try again shortly.");
+        }
+        long timeout = providerTimeoutMs;
+        try {
+            return successResult(future.get(timeout, java.util.concurrent.TimeUnit.MILLISECONDS));
+        } catch (java.util.concurrent.TimeoutException e) {
+            future.cancel(true);
+            log.warn("MCP: provider tool '{}' exceeded its {} ms deadline", tool.name(), timeout);
+            return plainError("The tool '" + tool.name() + "' did not finish within " + timeout + " ms.");
+        } catch (InterruptedException e) {
+            future.cancel(true);
+            Thread.currentThread().interrupt();
+            return plainError("The tool '" + tool.name() + "' was interrupted.");
+        } catch (java.util.concurrent.ExecutionException e) {
+            Throwable cause = e.getCause() == null ? e : e.getCause();
+            log.warn("MCP: provider tool '{}' failed ({}): {}", tool.name(), cause.getClass().getSimpleName(),
+                    ProviderSupport.sanitize(cause));
+            JsonNode structured = structuredError(cause);   // Valem's own typed failures keep their structure
+            if (structured != null) {
+                ObjectNode result = mapper.createObjectNode();
+                result.putArray("content").addObject().put("type", "text").put("text", pretty(structured));
+                result.set("structuredContent", structured);
+                result.put("isError", true);
+                return result;
+            }
+            return plainError(ProviderSupport.sanitize(cause));
+        } catch (RuntimeException e) {   // result serialisation failed
+            return plainError(ProviderSupport.sanitize(e));
+        }
     }
 
     /**
@@ -180,12 +346,12 @@ class ToolRegistry {
      *
      * @return the id the model was actually created under (the requested id, or a postfixed variant)
      */
-    private String createWithUniqueId(ModelSpec spec) {
+    private String createWithUniqueId(ModelSpec spec, String actor) {
         String baseId = spec.id();
         for (int attempt = 1; ; attempt++) {
             String candidateId = attempt == 1 ? baseId : baseId + "-" + attempt;
             try {
-                service.createModel(attempt == 1 ? spec : spec.withId(candidateId));
+                service.createModel(attempt == 1 ? spec : spec.withId(candidateId), actor);
                 return candidateId;
             } catch (RuntimeException e) {
                 if (isDuplicateId(e) && attempt <= MAX_ID_COLLISION_RETRIES) continue;
@@ -235,13 +401,14 @@ class ToolRegistry {
                 props.set("spec", describedSchema(SpecGenerationSchema.modelSpec(mapper),
                         "A full ModelSpec document (id, schema, derivations, constraints, effects, "
                         + "defaultValues, views)."));
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("spec");
             }),
             modelInfoOutputSchema(),
             annotations(false, false, false),
             args -> {
                 ModelSpec spec = mapper.treeToValue(required(args, "spec"), ModelSpec.class);
-                String createdId = createWithUniqueId(spec);
+                String createdId = createWithUniqueId(spec, actorArg(args));
                 return service.getInfo(createdId);   // richer than {id,status}: version + counts
             });
 
@@ -337,13 +504,15 @@ class ToolRegistry {
                 muts.put("additionalProperties", true);
                 boolProp(props, "includeTraces", "Include the full derivation/constraint trace "
                         + "in the result (default false).");
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("id").add("mutations");
             }),
             mutationOutputSchema(),
             annotations(false, false, false),
             args -> {
                 ModelService.MutationOutcome outcome =
-                        service.mutate(requiredText(args, "id"), parseMutations(required(args, "mutations")));
+                        service.mutate(requiredText(args, "id"), parseMutations(required(args, "mutations")),
+                                actorArg(args));
                 return mutationMap(outcome.result(), boolArg(args, "includeTraces", false));
             });
 
@@ -364,13 +533,14 @@ class ToolRegistry {
                 patch.putObject("items").put("type", "object");
                 boolProp(props, "includeTraces", "Include the full derivation/constraint trace "
                         + "in the result (default false).");
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("id").add("patch");
             }),
             mutationOutputSchema(),
             annotations(false, false, false),
             args -> {
                 ModelService.MutationOutcome outcome =
-                        service.patchMutate(requiredText(args, "id"), required(args, "patch"));
+                        service.patchMutate(requiredText(args, "id"), required(args, "patch"), actorArg(args));
                 return mutationMap(outcome.result(), boolArg(args, "includeTraces", false));
             });
 
@@ -404,12 +574,13 @@ class ToolRegistry {
                 snap.put("type", "object");
                 snap.put("description", "A snapshot object as returned by the 'snapshot' tool.");
                 snap.put("additionalProperties", true);
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("id").add("snapshot");
             }),
             annotations(false, true, true),
             args -> {
                 Snapshot snapshot = mapper.treeToValue(required(args, "snapshot"), Snapshot.class);
-                service.restore(requiredText(args, "id"), snapshot);
+                service.restore(requiredText(args, "id"), snapshot, actorArg(args));
                 return Map.of("restored", true);
             });
 
@@ -559,6 +730,7 @@ class ToolRegistry {
                         + "(wholesale). View tiers: upsertViews/removeViews/newDefaultView, "
                         + "upsertComponents/removeComponents, or newViewDefinition. Constants: "
                         + "upsertConstants/removeConstants or newConstants."));
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("id").add("evolution");
             }),
             objectSchema(schema -> {
@@ -569,18 +741,24 @@ class ToolRegistry {
             annotations(false, true, false),   // can remove derivations/constraints/effects → destructive
             args -> {
                 SpecEvolution evolution = mapper.treeToValue(required(args, "evolution"), SpecEvolution.class);
-                ModelSpec evolved = service.evolveSpec(requiredText(args, "id"), evolution);
+                ModelSpec evolved = service.evolveSpec(requiredText(args, "id"), evolution, actorArg(args));
                 return Map.of("id", evolved.id(), "version", evolved.version());
             });
 
         add("delete_model", "Delete model",
-            "Remove a model from the registry. Fails (isError) if the model does not exist.",
-            idSchema(),
+            "Remove a model from the registry. Fails (isError) if the model does not exist or the "
+            + "server's authorization policy refuses the delete.",
+            objectSchema(schema -> {
+                ObjectNode props = schema.putObject("properties");
+                stringProp(props, "id", "The model id.");
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
+                schema.putArray("required").add("id");
+            }),
             objectSchema(schema -> boolProp(schema.putObject("properties"), "deleted",
                     "True when the model was removed.")),
             annotations(false, true, false),
             args -> {
-                service.deleteModel(requiredText(args, "id"));
+                service.deleteModel(requiredText(args, "id"), actorArg(args));
                 return Map.of("deleted", true);
             });
 
@@ -634,6 +812,7 @@ class ToolRegistry {
                 ObjectNode props = schema.putObject("properties");
                 props.set("spec", describedSchema(SpecGenerationSchema.modelSpec(mapper),
                         "The ModelSpec to validate."));
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("spec");
             }),
             objectSchema(schema -> {
@@ -700,6 +879,7 @@ class ToolRegistry {
                 tests.put("type", "array");
                 tests.put("description", "Optional list of test cases (each with 'given' inputs and "
                         + "'expect' outputs); omit to run the spec's own embedded 'tests'.");
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("spec");
             }),
             objectSchema(schema -> {
@@ -731,6 +911,7 @@ class ToolRegistry {
                 muts.put("description", "Optional field mutations to apply, keyed by canonical JSON "
                         + "Path (e.g. {\"$.price\": 10, \"$.qty\": 3}).");
                 muts.put("additionalProperties", true);
+                stringProp(props, "actor", ACTOR_DESCRIPTION);
                 schema.putArray("required").add("spec");
             }),
             objectSchema(),   // freeform merged state of the throwaway model
@@ -977,6 +1158,7 @@ class ToolRegistry {
             return plainError("Unknown tool: '" + name + "'");
         }
         JsonNode args = (arguments == null || arguments.isNull()) ? mapper.createObjectNode() : arguments;
+        if (providerTools.containsKey(name)) return callProvider(tool, args);
         callProgress.set(progress);
         try {
             return successResult(tool.handler().handle(args));
@@ -1074,6 +1256,16 @@ class ToolRegistry {
                 vn.put("message", v.message());
                 vn.set("policy", mapper.valueToTree(v.policy()));
             }
+            return err;
+        }
+        // A write refused by the server's authorization hook: surface the structured reason.
+        if (e instanceof org.json_kula.valem.service.AuthorizationDeniedException ade) {
+            ObjectNode err = mapper.createObjectNode();
+            err.put("error", "Forbidden");
+            ObjectNode reason = err.putObject("reason");
+            reason.put("code", ade.reason().code());
+            reason.put("message", ade.reason().message());
+            if (ade.reason().path() != null) reason.put("path", ade.reason().path());
             return err;
         }
         // §3.3: per-field schema violations — the agent can fix the offending path/keyword and retry.
@@ -1237,6 +1429,23 @@ class ToolRegistry {
             throw new IllegalArgumentException("Missing required argument: '" + field + "'");
         }
         return node;
+    }
+
+    private static final String ACTOR_DESCRIPTION = "Optional opaque identity this write is made on behalf of "
+            + "(recorded in the audit and shown to the server's authorization policy). It is a claim, not "
+            + "authenticated by Valem.";
+
+    /**
+     * The optional {@code actor} argument; absent, null or blank means no actor. A present value that is not
+     * a string is an ERROR (never silently treated as "no actor", which would turn an attributed write into an
+     * anonymous one).
+     */
+    private static String actorArg(JsonNode args) {
+        JsonNode n = args.get("actor");
+        if (n == null || n.isNull()) return null;
+        if (!n.isTextual()) throw new IllegalArgumentException("'actor' must be a string");
+        if (n.asText().isBlank()) return null;
+        return n.asText().strip();
     }
 
     private static String requiredText(JsonNode args, String field) {

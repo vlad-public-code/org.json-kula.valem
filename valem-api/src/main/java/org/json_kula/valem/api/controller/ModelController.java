@@ -109,8 +109,27 @@ public class ModelController {
         this.watchManager = watchManager;
         // Persist the mutation patch inside the model lock (ordered log, in-lock timestamp).
         service.setMutationPersister(this::persistMutation);
+        // Everything that must follow a delete, whichever API asked for it.
+        service.addDeleteListener(new ModelService.DeleteListener() {
+            @Override public void onDeleted(String id) { cleanupAfterDelete(id, org.json_kula.valem.service.DeleteOptions.DEFAULT); }
+            @Override public void onDeleted(String id, org.json_kula.valem.service.DeleteOptions opts) { cleanupAfterDelete(id, opts); }
+        });
+        // Persist the spec (+ baseline snapshot on create) from the service itself, so a model created
+        // by any caller, including a plugin executor, survives a restart. Replaces the per-endpoint saves.
+        service.setSpecPersister(new org.json_kula.valem.api.persistence.ModelStoreSpecPersister(modelStore));
         // Append the durable audit record inside the same lock hold (append-only trail).
-        service.setAuditSink(this::recordAudit);
+        service.setAuditSink(new ModelService.AuditSink() {
+            @Override public void record(String modelId, String modelVersion, String source,
+                                         Map<String, JsonNode> mutations,
+                                         org.json_kula.valem.core.engine.ModelRuntime.MutationResult result, Instant at) {
+                recordAudit(modelId, modelVersion, source, null, mutations, result, at);
+            }
+            @Override public void record(String modelId, String modelVersion, String source, String actor,
+                                         Map<String, JsonNode> mutations,
+                                         org.json_kula.valem.core.engine.ModelRuntime.MutationResult result, Instant at) {
+                recordAudit(modelId, modelVersion, source, actor, mutations, result, at);
+            }
+        });
         // Broadcast every committed change over WebSocket — client mutations AND effect fold-backs
         // (ChangeListener fires for both; the old per-endpoint broadcast() calls below only covered
         // client mutations, so a subscriber never saw a timer/server/llm effect's own fold-back land).
@@ -138,20 +157,16 @@ public class ModelController {
     // ── Create ────────────────────────────────────────────────────────────────
 
     @PostMapping
-    public ResponseEntity<?> createModel(@RequestBody ModelSpec spec) {
+    public ResponseEntity<?> createModel(
+            @RequestBody ModelSpec spec,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
         // A branch (template.ref) is flattened + lineage-pinned into a self-contained inlined spec
         // before anything else; a plain spec passes through unchanged.
         ModelSpec effective = templateMaterializer.materialize(spec);
         compositionValidator.validate(effective, registeredSpecs());
-        service.createModel(effective);
+        service.createModel(effective, actorOf(actor));
         meterRegistry.counter("valem.models.created").increment();
-        persistSpec(effective.id(), effective);
-        // A defaultValues rule with path "$" seeds the root document at creation; persist the
-        // resulting baseline snapshot so a durable backend has state to reload.
-        boolean seededAtCreation = effective.defaultValues().stream().anyMatch(r -> "$".equals(r.path()));
-        if (seededAtCreation) {
-            persistSnapshot(effective.id(), service.snapshot(effective.id()));
-        }
+        // Spec + baseline snapshot are persisted by ModelService's SpecPersister hook (set above).
         return ResponseEntity
                 .created(URI.create("/models/" + effective.id()))
                 .body(CreateModelResponse.created(effective.id()));
@@ -159,13 +174,52 @@ public class ModelController {
 
     // ── Mutation ──────────────────────────────────────────────────────────────
 
+    /**
+     * Optional caller identity, recorded in the audit and passed to the authorization hook. Valem does
+     * NOT authenticate it: any caller can send any value. A trusted reverse proxy or auth filter must set
+     * or overwrite (and strip client-supplied copies of) this header, or it proves nothing.
+     */
+    public static final String ACTOR_HEADER = "X-Valem-Actor";
+
+    /** Longest accepted actor, in characters. */
+    public static final int MAX_ACTOR_LENGTH = 256;
+
+    /**
+     * Parses the actor header. Blank = no actor. Rejects (IllegalArgumentException, HTTP 400) a value that is
+     * longer than {@value #MAX_ACTOR_LENGTH}, contains a control or other non-printable character, or contains
+     * a comma: a repeated header reaches the server comma-joined, and a joined value is not one identity.
+     * (Consequence: an actor id may not contain a comma.)
+     */
+    public static String actorOf(String header) {
+        if (header == null || header.isBlank()) return null;
+        String a = header.strip();
+        if (a.length() > MAX_ACTOR_LENGTH) {
+            throw new IllegalArgumentException(ACTOR_HEADER + " is longer than " + MAX_ACTOR_LENGTH + " characters");
+        }
+        for (int i = 0; i < a.length(); i++) {
+            char c = a.charAt(i);
+            int type = Character.getType(c);
+            if (c == ',') {
+                throw new IllegalArgumentException(ACTOR_HEADER
+                        + " must be a single value (a comma, e.g. from a repeated header, is not allowed)");
+            }
+            if (Character.isISOControl(c) || type == Character.UNASSIGNED || type == Character.FORMAT
+                    || type == Character.LINE_SEPARATOR || type == Character.PARAGRAPH_SEPARATOR
+                    || type == Character.SURROGATE || type == Character.PRIVATE_USE) {
+                throw new IllegalArgumentException(ACTOR_HEADER + " contains a non-printable character");
+            }
+        }
+        return a;
+    }
+
     @PostMapping("/{id}/mutations")
     public ResponseEntity<?> mutate(
             @PathVariable("id") String id,
             @RequestBody Map<String, JsonNode> mutations,
-            @RequestHeader(value = "X-View",  required = false) String viewHeader) {
+            @RequestHeader(value = "X-View",  required = false) String viewHeader,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
 
-        ModelService.MutationOutcome outcome = timedMutate(() -> service.mutate(id, mutations));
+        ModelService.MutationOutcome outcome = timedMutate(() -> service.mutate(id, mutations, actorOf(actor)));
         Map<String, EvaluatedComponent> delta = viewDelta(id, viewHeader, outcome.result());
         return ResponseEntity.ok(MutationResponse.from(outcome.result(), delta));
     }
@@ -174,9 +228,10 @@ public class ModelController {
     public ResponseEntity<?> patchMutate(
             @PathVariable("id") String id,
             @RequestBody JsonNode patchDoc,
-            @RequestHeader(value = "X-View",  required = false) String viewHeader) {
+            @RequestHeader(value = "X-View",  required = false) String viewHeader,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
 
-        ModelService.MutationOutcome outcome = timedMutate(() -> service.patchMutate(id, patchDoc));
+        ModelService.MutationOutcome outcome = timedMutate(() -> service.patchMutate(id, patchDoc, actorOf(actor)));
         Map<String, EvaluatedComponent> delta = viewDelta(id, viewHeader, outcome.result());
         return ResponseEntity.ok(MutationResponse.from(outcome.result(), delta));
     }
@@ -421,9 +476,10 @@ public class ModelController {
     @PostMapping("/{id}/restore")
     public ResponseEntity<Void> restore(
             @PathVariable("id") String id,
-            @RequestBody Snapshot snapshot) {
+            @RequestBody Snapshot snapshot,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
 
-        service.restore(id, snapshot);
+        service.restore(id, snapshot, actorOf(actor));
         persistSnapshot(id, snapshot);
         return ResponseEntity.noContent().build();
     }
@@ -433,14 +489,15 @@ public class ModelController {
     @PostMapping("/{id}/spec/evolve")
     public ResponseEntity<?> evolveSpec(
             @PathVariable("id") String id,
-            @RequestBody SpecEvolution evolution) {
+            @RequestBody SpecEvolution evolution,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
 
         // Validate the evolved topology before mutating the model (an evolve may add/remove links).
         ModelSpec evolvedPreview = evolution.applyTo(service.getSpec(id));
         compositionValidator.validate(evolvedPreview, registeredSpecs());
 
-        ModelSpec evolved = service.evolveSpec(id, evolution);
-        persistSpec(id, evolved);
+        ModelSpec evolved = service.evolveSpec(id, evolution, actorOf(actor));
+        // The evolved spec is persisted by ModelService's SpecPersister hook.
         return ResponseEntity.ok(Map.of("id", id, "version", evolved.version()));
     }
 
@@ -457,26 +514,28 @@ public class ModelController {
     // ── Delete ────────────────────────────────────────────────────────────────
 
     @DeleteMapping("/{id}")
-    public ResponseEntity<Void> deleteModel(@PathVariable("id") String id) {
-        service.deleteModel(id);
-        watchManager.teardownForModel(id);   // close any watch subscriptions involving this model
-        try { modelStore.delete(id); } catch (IOException e) {
-            log.warn("Failed to delete persisted data for model '{}': {}", id, e.getMessage());
-        }
-        try { auditStore.deleteAudit(id); } catch (IOException e) {
-            log.warn("Failed to delete audit trail for model '{}': {}", id, e.getMessage());
-        }
+    public ResponseEntity<Void> deleteModel(
+            @PathVariable("id") String id,
+            @RequestHeader(value = ACTOR_HEADER, required = false) String actor) {
+        // The service asks the authorization hook (source 'delete') BEFORE removing anything; only after it
+        // allowed the delete do we remove the persisted spec/state/audit, so a denied delete changes nothing.
+        service.deleteModel(id, actorOf(actor), org.json_kula.valem.service.DeleteOptions.withAudit());
+        // Persisted spec/state removal (SpecPersister.delete), watch teardown and audit deletion happen in the
+        // service's delete path / the delete listener registered in the constructor, so a delete through MCP or
+        // the console cleans up the same way.
         return ResponseEntity.noContent().build();
     }
 
-    // ── Persistence helpers ───────────────────────────────────────────────────
-
-    private void persistSpec(String modelId, ModelSpec spec) {
-        try { modelStore.saveSpec(modelId, spec); }
-        catch (IOException e) {
-            log.warn("Failed to persist spec for model '{}': {}", modelId, e.getMessage());
+    private void cleanupAfterDelete(String id, org.json_kula.valem.service.DeleteOptions opts) {
+        watchManager.teardownForModel(id);   // close any watch subscriptions involving this model
+        // The audit trail goes only when the caller asked (REST DELETE); MCP and console deletes retain it.
+        if (!opts.deleteAudit()) return;
+        try { auditStore.deleteAudit(id); } catch (IOException e) {
+            log.warn("Failed to delete audit trail for model '{}': {}", id, e.getMessage());
         }
     }
+
+    // ── Persistence helpers ───────────────────────────────────────────────────
 
     private void persistSnapshot(String modelId, Snapshot snapshot) {
         try { modelStore.saveSnapshot(modelId, snapshot); }
@@ -505,7 +564,7 @@ public class ModelController {
      * it to the append-only {@link AuditStore}. No-op (fast return) when audit is disabled. Errors are
      * logged and swallowed so an audit hiccup never fails the mutation request.
      */
-    private void recordAudit(String modelId, String modelVersion, String source,
+    private void recordAudit(String modelId, String modelVersion, String source, String actor,
                              Map<String, JsonNode> mutations,
                              org.json_kula.valem.core.engine.ModelRuntime.MutationResult result,
                              Instant at) {
@@ -518,7 +577,7 @@ public class ModelController {
                     .map(org.json_kula.valem.core.engine.EffectRequest::effectId)
                     .toList();
             auditStore.append(AuditRecord.of(
-                    modelId, at, modelVersion, source, mutations,
+                    modelId, at, modelVersion, source, actor, mutations,
                     result.derivedUpdated(), flagged, effects, result.traces()));
             meterRegistry.counter("valem.audit.records", "source", source).increment();
         } catch (IOException e) {

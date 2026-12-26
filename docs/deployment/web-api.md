@@ -96,7 +96,7 @@ java -jar valem-web/target/valem-web-1.0.0-SNAPSHOT.jar
 | `GET` | `/models/{id}/state` | Full merged state (base + derived); `?at=` for point-in-time |
 | `GET` | `/models/{id}/schema/{path}` | Effective JSON Schema for a field |
 | `GET` | `/models/{id}/explain/{path}` | Constraint / derivation evaluation traces |
-| `GET` | `/models/{id}/audit` | Durable, tamper-evident audit trail |
+| `GET` | `/models/{id}/audit` | Durable, hash-chained audit trail |
 | `POST` | `/models/{id}/snapshot` · `/restore` | Capture / restore a state snapshot |
 | `POST` | `/models/{id}/spec/evolve` | Incremental spec evolution |
 | `DELETE` | `/models/{id}` | Remove a model |

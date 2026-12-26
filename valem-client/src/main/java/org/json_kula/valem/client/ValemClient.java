@@ -54,6 +54,7 @@ public final class ValemClient implements AutoCloseable {
     private final ObjectMapper  mapper;
     private final WsConnector   wsConnector;
     private final long[]        backoffMs;
+    private final String        actor;     // nullable; sent as X-Valem-Actor
 
     private volatile ScheduledExecutorService reconnectScheduler;
 
@@ -100,6 +101,7 @@ public final class ValemClient implements AutoCloseable {
     ValemClient(String baseUrl, String apiKey, String authHeaderName, String authHeaderPrefix,
                      HttpClient http, WsConnector wsConnector, ObjectMapper mapper, long[] backoffMs) {
         if (baseUrl == null || baseUrl.isBlank()) throw new IllegalArgumentException("baseUrl required");
+        this.actor           = null;
         this.baseUrl         = baseUrl.replaceAll("/+$", "");
         this.apiKey          = (apiKey == null || apiKey.isBlank()) ? null : apiKey;
         this.authHeaderName  = authHeaderName;
@@ -109,6 +111,30 @@ public final class ValemClient implements AutoCloseable {
         this.backoffMs   = backoffMs.clone();
         this.wsConnector = wsConnector != null ? wsConnector
                 : (uri, listener) -> this.http.newWebSocketBuilder().buildAsync(uri, listener);
+    }
+
+    private ValemClient(ValemClient from, String actor) {
+        this.baseUrl         = from.baseUrl;
+        this.apiKey          = from.apiKey;
+        this.authHeaderName  = from.authHeaderName;
+        this.authHeaderValue = from.authHeaderValue;
+        this.http            = from.http;
+        this.mapper          = from.mapper;
+        this.wsConnector     = from.wsConnector;
+        this.backoffMs       = from.backoffMs;
+        this.actor           = (actor == null || actor.isBlank()) ? null : actor;
+    }
+
+    /**
+     * A client that sends {@code actor} as the {@code X-Valem-Actor} header on every request (the server
+     * records it on writes and passes it to its authorization hook). Use printable ASCII (an id or subject).
+     *
+     * <p><b>The server does not authenticate this value.</b> A deployment that cares must have a trusted
+     * proxy or auth filter set or overwrite the header; a value sent by a client is only a claim. The
+     * returned client shares the HTTP connection pool but has its own subscriptions.
+     */
+    public ValemClient withActor(String actor) {
+        return new ValemClient(this, actor);
     }
 
     // ── Models ────────────────────────────────────────────────────────────────
@@ -508,6 +534,7 @@ public final class ValemClient implements AutoCloseable {
         if (body != null) b.header("Content-Type", contentType == null ? "application/json" : contentType);
         if (authHeaderValue != null) b.header(authHeaderName, authHeaderValue);
         extraHeaders.forEach(b::header);
+        if (actor != null) b.header("X-Valem-Actor", actor);
 
         HttpResponse<String> res;
         try {

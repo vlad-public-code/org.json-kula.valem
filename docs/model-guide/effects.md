@@ -47,6 +47,14 @@ pending → in_flight → applied | failed | cancelled
   the stale result is never applied — the effect is *superseded* (discarded and re-fired for the
   latest value) or *cancelled* (the trigger no longer holds). A stale response can't overwrite a
   newer input.
+- **`response.set` context:** the `server`, `llm`, `link` and `timer` executors evaluate each
+  `response.set` expression against the model's current merged state, with `$response` bound, so a
+  mapping can copy state (for provenance, e.g. `brief.key`) as well as response fields. A reference
+  to missing state yields null. The state is read just before the compare-and-swap, not inside it:
+  state that changes in that short window and is not covered by the `dedupeKey` is read stale (the
+  timer always behaved this way). The CAS still decides applied / superseded / cancelled from the
+  `dedupeKey` alone. Evaluating inside the CAS critical section would need `completeFoldback` to
+  take an evaluator callback, which is not a cheap change, so it is not done.
 - **Deterministic replay:** fold-backs enter state through `ModelService.mutate`, so history
   replays byte-for-byte without re-contacting the outside world.
 
@@ -93,14 +101,27 @@ Register it for `ServiceLoader` discovery — one line in
 com.example.MyEffectKind
 ```
 
+A kind that needs structured configuration of its own reads the effect's optional free-form
+`config` object (`effect.config()`, `null` when absent) in `validate` and `resolve` and copies what
+the executor needs into `params`; the built-in kinds ignore it, and it round-trips with the spec.
+
 If your kind is fire-and-surface with no fold-back (like `caller`), override
 `durable()` to return `false`; durable kinds participate in crash-recovery reconcile and
-superseded re-fire automatically.
+superseded re-fire automatically. On load, reconcile re-drives an effect that was left
+`pending`/`in_flight`, **and** one whose persisted edge key (`statusPath.key`) is stale relative to the
+current `dedupeKey` while the trigger still holds. The latter is the crash window between a fold-back
+commit and the next fire's `in_flight` marker, which would otherwise end a self-re-arming chain (such as
+a repeating timer) for good.
 
 ### 2. The shell half: `EffectExecutor`
 
 Extend `EffectShell` to inherit the status machine and the keyed compare-and-swap fold-back —
-the same machinery the built-in HTTP/LLM shells use:
+the same machinery the built-in HTTP/LLM shells use. `applyFoldback(...)` returns the decision it
+took (`CURRENT` applied, `SUPERSEDED` discarded and re-fired for the newer key, `CANCELLED` trigger no
+longer held), so an executor can react to a stale result. An executor that creates models itself
+(`service.createModel`) needs no persistence code: `ModelService`'s spec-persist hook (see
+[Persistence & operations]({% link deployment/operations.md %})) stores the spec and baseline snapshot, so
+the created model survives a restart:
 
 ```java
 public class MyEffectExecutor extends EffectShell implements EffectExecutor {

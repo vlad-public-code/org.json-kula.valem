@@ -326,6 +326,16 @@ class FilesystemModelStoreTest {
 
     // ── helpers ───────────────────────────────────────────────────────────────
 
+    @Test
+    void saveSpec_and_loadSpec_round_trip_extension_sections() throws Exception {
+        FilesystemModelStore s = store();
+        ModelSpec spec = MAPPER.readValue(
+                "{\"id\":\"ext\",\"schema\":{},\"custom\":{\"k\":[1,2]}}", ModelSpec.class);
+        s.saveSpec("ext", spec);
+        assertThat(s.loadSpec("ext")).isPresent();
+        assertThat(s.loadSpec("ext").get().extensions().get("custom").toString()).isEqualTo("{\"k\":[1,2]}");
+    }
+
     private static ModelSpec spec(String id) throws Exception {
         return MAPPER.readValue("{\"id\":\"" + id + "\",\"schema\":{}}", ModelSpec.class);
     }

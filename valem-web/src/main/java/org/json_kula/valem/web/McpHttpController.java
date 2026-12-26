@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ArrayNode;
 import org.json_kula.valem.mcp.McpHttpSession;
+import org.json_kula.valem.mcp.McpToolProvider;
 import org.json_kula.valem.service.ModelService;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -72,13 +73,38 @@ public class McpHttpController {
         return t;
     });
 
+    /** Tool providers contributed as Spring beans; ServiceLoader providers are found by the MCP server itself. */
+    private final List<McpToolProvider> toolProviders;
+
     public McpHttpController(ModelService service, ObjectMapper mapper,
                              @Value("${valem.mcp.allowed-origins:}") String origins) {
+        this(service, mapper, origins, List.of());
+    }
+
+    @org.springframework.beans.factory.annotation.Autowired
+    public McpHttpController(ModelService service, ObjectMapper mapper,
+                             @Value("${valem.mcp.allowed-origins:}") String origins,
+                             org.springframework.beans.factory.ObjectProvider<McpToolProvider> providers) {
+        this(service, mapper, origins, providers.orderedStream().toList());
+    }
+
+    McpHttpController(ModelService service, ObjectMapper mapper, String origins,
+                      List<McpToolProvider> toolProviders) {
+        this.toolProviders = List.copyOf(toolProviders);
         this.service = service;
         this.mapper  = mapper;
         this.allowedOrigins = origins == null || origins.isBlank()
                 ? List.of()
                 : Arrays.stream(origins.split(",")).map(String::trim).filter(s -> !s.isEmpty()).toList();
+    }
+
+    /**
+     * Builds one throwaway session at startup so a tool-name clash or an invalid provider fails the application
+     * start, not the first agent that connects.
+     */
+    @jakarta.annotation.PostConstruct
+    void verifyToolProviders() {
+        new McpHttpSession("startup-check", service, mapper, toolProviders, true).close();
     }
 
     // ── POST: client → server messages ────────────────────────────────────────────
@@ -110,11 +136,11 @@ public class McpHttpController {
             if (sessions.size() >= MAX_SESSIONS) {
                 return json(HttpStatus.TOO_MANY_REQUESTS, errorEnvelope("Too many MCP sessions"));
             }
-            session = new McpHttpSession(UUID.randomUUID().toString(), service, mapper);
+            session = new McpHttpSession(UUID.randomUUID().toString(), service, mapper, toolProviders);
             sessions.put(session.id(), session);
         } else {
             // Stateless fallback: a one-off session for a lone tool call with no session management.
-            session = new McpHttpSession(UUID.randomUUID().toString(), service, mapper);
+            session = new McpHttpSession(UUID.randomUUID().toString(), service, mapper, toolProviders);
             transient_ = true;
         }
 

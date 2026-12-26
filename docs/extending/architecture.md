@@ -216,8 +216,7 @@ Exceptions thrown by `ModelService` (`ModelNotFoundException`, `ModelAlreadyExis
 **Spring Boot REST** (`ModelController`) — thin HTTP adapter over `ModelService`:
 - Delegates to the service, maps results (and domain exceptions) to `ResponseEntity`
 - After mutations: broadcasts `ChangeEvent` to WebSocket subscribers, and (when a durable backend is configured) appends the RFC 6902 mutation patch to the incremental log **inside the model lock**
-- After create: persists spec
-- After spec evolve: persists evolved spec
+- After create / spec evolve: spec (and, on create, a baseline snapshot) is persisted by `ModelStoreSpecPersister`, installed on `ModelService.setSpecPersister` so every creator of a model is covered, not just this controller
 - After delete: removes persisted data
 
 **WebSocket** (`ValemWebSocketHandler`) — bare Spring WebSocket (not STOMP). Path `/models/{modelId}/subscribe`. Broadcasts `ChangeEvent` JSON frames to all open sessions for the model after each committed mutation. Optional `?paths=` prefix filter.

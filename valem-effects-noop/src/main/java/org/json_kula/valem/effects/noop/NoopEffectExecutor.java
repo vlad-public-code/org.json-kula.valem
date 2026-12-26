@@ -46,7 +46,7 @@ public class NoopEffectExecutor extends EffectShell implements EffectExecutor {
     private void run(String modelId, EffectRequest.Plugin p) {
         long start = startTimer();
         try {
-            setPhase(modelId, p.statusPath(), p.dedupeKey(), "in_flight", null);
+            setPhase(modelId, p.effectId(), p.statusPath(), p.dedupeKey(), "in_flight", null);
             // No I/O: the "response" is just the echoed, already-evaluated payload.
             JsonataBindings bindings = new JsonataBindings().bindValue("response", p.params());
             Map<String, JsonNode> values = evalResponseSet(p.responseSet(), mapper.nullNode(), bindings);
@@ -54,7 +54,7 @@ public class NoopEffectExecutor extends EffectShell implements EffectExecutor {
             recordSuccess(NoopEffectKind.KIND, start);
         } catch (Exception e) {
             log.warn("noop effect '{}' on model '{}' failed: {}", p.effectId(), modelId, e.toString());
-            setPhase(modelId, p.statusPath(), p.dedupeKey(), "failed", e.getMessage());
+            setPhase(modelId, p.effectId(), p.statusPath(), p.dedupeKey(), "failed", e.getMessage());
             recordFailure(NoopEffectKind.KIND, start);
         }
     }

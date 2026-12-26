@@ -38,6 +38,18 @@ Persistence layout:
   mutations.jsonl — incremental RFC 6902 mutation log appended after every committed mutation
   audit.jsonl     — durable append-only audit trail (when an audit backend is enabled)
 ```
+A model's spec and a baseline snapshot are written by a hook on `ModelService`
+(`setSpecPersister`) that fires after every successful `createModel` and after every spec evolution, in
+the same lock hold. Because the hook lives in the service, **every** creator is covered: the REST and
+MCP endpoints and a plugin effect executor that calls `service.createModel` itself. The baseline
+snapshot is always saved at create, so a model without a root `$` `defaultValues` rule still keeps its
+mutated state across a restart. Embedders install their own `SpecPersister`; the default is none.
+
+The hook, including the baseline snapshot, runs **under the model's lock**, so a slow store blocks
+that model's writes (mutations, evolutions) for the duration; keep `SpecPersister` implementations
+fast. This is deliberate: the spec and baseline are saved before the model becomes visible to any
+other writer, so no mutation-log entry can ever precede the spec it replays against.
+
 State persists as a baseline snapshot plus an incremental mutation log; on load the log is replayed
 create-as-you-go, and it is compacted back into a new baseline once it passes
 `valem.storage.compaction-threshold`. Writes are atomic (`.tmp` then rename); a crash mid-write
